@@ -815,6 +815,7 @@ typedef enum invalidation_flag_bit {
     invalidation_flag_bit_height_measure    = 8,
     invalidation_flag_bit_height_distribute = 16,
     invalidation_flag_bit_position          = 32,
+    invalidation_flag_bit_reported          = 64,   // Parent saw node measure
 } invalidation_flag_bit;
 typedef unsigned char invalidation_mask;
 
@@ -834,6 +835,7 @@ typedef struct node_stable_index {
 typedef struct cache_slot {
     node_stable_index       key;
     unsigned char           last_frame_used;
+    invalidation_mask       clean;              // Passes not requiring rerun; 0 on new slot
     size_t                  value_child_count;
     arb_node_layout_state   value_state;
 } cache_slot;
@@ -916,7 +918,7 @@ struct arb_cache {
     size_t                  clipbox_requests_count;
     arb_clipbox_request*    clipbox_requests;
 
-    // Flatten tree
+    // Flatten tree - dfs preorder
     // SoA design; Each array elements capacity >= flatten_tree_capacity; 
     // flatten_tree_capacity is min of all
     size_t                  flatten_tree_capacity;
@@ -924,9 +926,13 @@ struct arb_cache {
     cache_slot**            flatten_tree_slots;
     storage_cache_slot**    flatten_tree_storages;
     const void**            flatten_tree_variables;
-    arb_node_layout_state** flatten_tree_states;
     size_t*                 flatten_tree_subtrees;
-    invalidation_mask*      flatten_tree_masks;
+
+    // Arena - working stack of passes, any type
+    // Grow causes emergency jump, as hashmaps do
+    size_t                  arena_capacity;
+    size_t                  arena_size;
+    char*                   arena;
 
     // Previous frame cursor state
     arb_input_state         previous_frame_input_state;
@@ -941,6 +947,7 @@ arb_cache* arb_create_cache() {
 static void free_cached_text_alloc_requests(arb_cache* cache);
 static void text_cache_hashmap_garbage_collect(arb_cache* cache);
 static void storage_cache_hashmap_garbage_collect(arb_cache* cache);
+static void flatten_tree_cache_free(arb_cache* cache);
 void arb_free_cache(arb_cache* cache) {
     if (!cache) return;
 
@@ -954,11 +961,14 @@ void arb_free_cache(arb_cache* cache) {
 
     free(cache->cache_slots);
     free(cache->text_cache_slots);
+    free(cache->storage_cache_slots);
     free(cache->text_free_requests);
     free(cache->text_alloc_requests);
     free(cache->clipbox_requests);
     free(cache->draw_requests);
     free(cache->input_boxes);
+    flatten_tree_cache_free(cache);
+    free(cache->arena);
     free(cache);
 }
 
@@ -1017,9 +1027,7 @@ static void PREFIX##_hashmap_grow(arb_cache* cache) {                           
 static SLOT_TYPE* PREFIX##_hashmap_get(                                         \
     arb_cache* cache, node_stable_index key                                     \
 ) {                                                                             \
-    if ((cache->FILL_FIELD + 1) * 10 >= cache->CAP_FIELD * 7) {                 \
-        PREFIX##_hashmap_grow(cache);                                           \
-    }                                                                           \
+    if (!cache->CAP_FIELD) PREFIX##_hashmap_grow(cache);                        \
 \
     size_t mask = cache->CAP_FIELD - 1;                                         \
     size_t idx  = hash_key(key) & mask;                                         \
@@ -1030,6 +1038,8 @@ static SLOT_TYPE* PREFIX##_hashmap_get(                                         
 \
         if (time == LAST_FRAME_USED_EMPTY) {                                    \
             if (tombstone) slot = tombstone;                                    \
+            else if ((cache->FILL_FIELD + 1) * 10 >= cache->CAP_FIELD * 7)      \
+                PREFIX##_hashmap_grow(cache);   /* Grow only on insertion */    \
             else cache->FILL_FIELD++;                                           \
             *slot = (SLOT_TYPE){.key = key};                                    \
             slot->last_frame_used = cache->frame_index;                         \
@@ -1128,13 +1138,46 @@ static inline void free_cached_text_alloc_requests(arb_cache* cache) {
     cache->text_alloc_requests_count = 0;
 }
 // ===========================
+// Cache arena
+
+#define ARENA_ALIGN(bytes) (((bytes) + _Alignof(max_align_t) - 1) & ~(_Alignof(max_align_t) - 1))
+
+// Always emergency jumps
+static void arena_grow(arb_cache* cache, size_t bytes) {
+    size_t new_cap = cache->arena_capacity ? cache->arena_capacity : 64;
+    while (new_cap < bytes) new_cap *= 2;
+
+    char* new_arena = realloc(cache->arena, new_cap);
+    if (!new_arena) longjmp(cache->emergency, emergency_jump_flag_allocation_failure);
+
+    cache->arena          = new_arena;
+    cache->arena_capacity = new_cap;
+    longjmp(cache->emergency, emergency_jump_flag_grow_occured);
+}
+
+// Definies two functions:
+// ELEMENT_TYPE* PREFIX##_arena_push (arb_cache* cache, size_t count);
+// ELEMENT_TYPE* PREFIX##_arena_pop  (arb_cache* cache, size_t count);
+// Push may cause emergency jump; Pop returns popped elements, valid until next push
+#define DEFINE_ARENA_FUNCS(PREFIX, ELEMENT_TYPE)                                                \
+static ELEMENT_TYPE* PREFIX##_arena_push(arb_cache* cache, size_t count) {                      \
+    size_t bytes = ARENA_ALIGN(count * sizeof(ELEMENT_TYPE));                                   \
+    if (cache->arena_size + bytes > cache->arena_capacity) arena_grow(cache, cache->arena_size + bytes); \
+    cache->arena_size += bytes;                                                                 \
+    return (ELEMENT_TYPE*)(cache->arena + cache->arena_size - bytes);                           \
+}                                                                                               \
+static ELEMENT_TYPE* PREFIX##_arena_pop(arb_cache* cache, size_t count) {                       \
+    cache->arena_size -= ARENA_ALIGN(count * sizeof(ELEMENT_TYPE));                             \
+    return (ELEMENT_TYPE*)(cache->arena + cache->arena_size);                                   \
+}
+
+// ===========================
 // Cache flatten tree
 
 static void flatten_tree_cache_free(arb_cache* cache) {
     free(cache->flatten_tree_variables);    cache->flatten_tree_variables = NULL;
     free(cache->flatten_tree_slots);        cache->flatten_tree_slots = NULL;
     free(cache->flatten_tree_storages);     cache->flatten_tree_storages = NULL;
-    free(cache->flatten_tree_states);       cache->flatten_tree_states = NULL;
     free(cache->flatten_tree_subtrees);     cache->flatten_tree_subtrees = NULL;
     cache->flatten_tree_capacity = 0;       cache->flatten_tree_count = 0;
 }
@@ -1143,14 +1186,12 @@ static void flatten_tree_cache_clear(arb_cache* cache) {
     cache->flatten_tree_count = 0;
 }
 
+// Subtree is set when node subtree is closed
 static void flatten_tree_cache_push(
     arb_cache*              cache,
     cache_slot*             slot,
     storage_cache_slot*     storage,
-    const void*             variable,
-    arb_node_layout_state*  state,
-    size_t                  subtree,
-    invalidation_mask       mask
+    const void*             variable
 ) {
     if (cache->flatten_tree_count >= cache->flatten_tree_capacity) {
         size_t new_cap = cache->flatten_tree_capacity ? cache->flatten_tree_capacity * 2 : 64;
@@ -1166,9 +1207,7 @@ static void flatten_tree_cache_push(
         ARRAY_REALLOC(variables);
         ARRAY_REALLOC(slots);
         ARRAY_REALLOC(storages);
-        ARRAY_REALLOC(states);
         ARRAY_REALLOC(subtrees);
-        ARRAY_REALLOC(masks);
         #undef ARRAY_REALLOC
 
         cache->flatten_tree_capacity = new_cap;
@@ -1178,9 +1217,6 @@ static void flatten_tree_cache_push(
     cache->flatten_tree_variables[index]= variable;
     cache->flatten_tree_slots[index]    = slot;
     cache->flatten_tree_storages[index] = storage;
-    cache->flatten_tree_states[index]   = state;
-    cache->flatten_tree_subtrees[index] = subtree;
-    cache->flatten_tree_masks[index]    = mask;
     cache->flatten_tree_count++;
 }
 
@@ -1345,13 +1381,361 @@ static void update_pass(
 
 // ===========================
 // Flatten Pass
+// Builds dfs preorder flatten tree; Only pass inserting into hashmaps
+// Dirtiness is kept in slots clean masks, so redo after emergency jump is safe
+
+typedef struct flatten_frame {
+    const arb_node*         node;       // Next sibling to visit
+    const void*             instance;   // Instance at node
+    const void*             variable;   // Variable at node
+    storage_cache_slot*     storage;    // Storage  at node
+    size_t                  parent;     // Siblings parent index
+    size_t                  count;      // Siblings visited
+    invalidation_mask       scope;      // Passes allowed by closest invalidation gate
+} flatten_frame;
+DEFINE_ARENA_FUNCS(flatten_frame, flatten_frame)
+
+#define FLATTEN_NO_PARENT ((size_t)-1)
 
 static void flatten_pass(
-    arb_cache*      cache,
-    const arb_node* root,
-    float           delta_time
+    arb_cache*          cache,
+    const arb_node*     root,
+    invalidation_mask   forced
 ) {
-    
+    flatten_tree_cache_clear(cache);
+    *flatten_frame_arena_push(cache, 1) = (flatten_frame){
+        .node = root, .parent = FLATTEN_NO_PARENT, .scope = arb_invalidation_flag_all
+    };
+
+    while (cache->arena_size) {
+        flatten_frame f = *flatten_frame_arena_pop(cache, 1);
+
+        // Siblings end, close parent subtree
+        int array = f.parent != FLATTEN_NO_PARENT && cache->flatten_tree_slots[f.parent]->key.node->type->array_child;
+        if (!f.node || (array ? f.node->type != &arb_indirect_type : f.count || !f.node->type)) {
+            if (f.parent == FLATTEN_NO_PARENT) continue;
+            cache_slot* parent = cache->flatten_tree_slots[f.parent];
+            if (parent->value_child_count != f.count) parent->clean = 0;   // Structure changed
+            parent->value_child_count = f.count;
+            cache->flatten_tree_subtrees[f.parent] = cache->flatten_tree_count - f.parent;
+            continue;
+        }
+
+        // Continue siblings after node subtree
+        const arb_node* node = f.node++; f.count++;
+        *flatten_frame_arena_push(cache, 1) = f;
+
+        // Visit node
+        cache_slot* slot  = cache_hashmap_get(cache, (node_stable_index){node, f.instance});
+        size_t      index = cache->flatten_tree_count;
+        flatten_tree_cache_push(cache, slot, f.storage, f.variable);
+        slot->clean &= ~(f.scope | forced);
+
+        // Children context
+        const void*   data  = get_node_data(node, f.instance, f.variable, f.storage);
+        flatten_frame child = {
+            get_node_child(node, f.instance, f.variable, f.storage), f.instance, f.variable, f.storage, index, 0, f.scope
+        };
+        if      (node->type == &arb_instance_type) child.instance = data;
+        else if (node->type == &arb_variable_type) child.variable = data;
+        else if (node->type == &arb_storage_type)  child.storage  = storage_cache_hashmap_get_with_alloc(cache, slot->key, f.variable, f.storage);
+        else if (node->type == &arb_invalidation_type) {
+            const arb_invalidation_data* inv = data; child.scope = 0;
+            if (inv && inv->flag_always_ptr)     child.scope |= *inv->flag_always_ptr;
+            if (inv && inv->flag_consumable_ptr) child.scope |= *inv->flag_consumable_ptr;
+            child.scope &= arb_invalidation_flag_all;
+        }
+        else if (node->type == &arb_text_type && !text_cache_hashmap_get(cache, slot->key)->last_frame_rebuild) {
+            slot->clean = 0; // Never built
+        }
+        *flatten_frame_arena_push(cache, 1) = child;
+    }
+}
+
+static inline const void* flatten_tree_data(arb_cache* cache, size_t i) {
+    const cache_slot* slot = cache->flatten_tree_slots[i];
+    return get_node_data(slot->key.node, slot->key.instance, cache->flatten_tree_variables[i], cache->flatten_tree_storages[i]);
+}
+
+// ===========================
+// Layout Passes
+// Linear walks over preorder: bottom-up backward, top-down forward
+// Children of i: c = i + 1, stepping by subtree, until i + subtree
+
+DEFINE_ARENA_FUNCS(layout_state, arb_node_layout_state*)
+DEFINE_ARENA_FUNCS(int, int)
+
+static void layout_call(arb_cache* cache, size_t i, arb_node_layout_func func, float delta_time) {
+    if (!func) return;
+    cache_slot*             slot     = cache->flatten_tree_slots[i];
+    const size_t*           subtrees = cache->flatten_tree_subtrees;
+    arb_node_layout_state** children = layout_state_arena_push(cache, slot->value_child_count);
+
+    arb_node_layout_state** child = children;
+    for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) *child++ = &cache->flatten_tree_slots[c]->value_state;
+
+    func(&(arb_node_layout_func_arguments){
+        .node_data          = flatten_tree_data(cache, i),
+        .storage_data       = safe_storage_slot_get_allocation(cache->flatten_tree_storages[i]),
+        .resolution_x       = cache->resolution_x,
+        .resolution_y       = cache->resolution_y,
+        .delta_time         = delta_time,
+        .node_state         = &slot->value_state,
+        .children_count     = slot->value_child_count,
+        .children_states    = children
+    });
+    layout_state_arena_pop(cache, slot->value_child_count);
+}
+
+// Text pass, rebuilds dirty texts; On size change marks own measure
+static void text_pass(arb_cache* cache) {
+    for (size_t i = 0; i < cache->flatten_tree_count; i++) {
+        cache_slot* slot = cache->flatten_tree_slots[i];
+        if (slot->key.node->type != &arb_text_type || slot->clean & invalidation_flag_bit_text) continue;
+
+        const arb_text_data* tdata = flatten_tree_data(cache, i);
+        if (!tdata || !tdata->style || !tdata->text) continue;
+
+        text_cache_slot* text = text_cache_hashmap_get(cache, slot->key);
+        int width = text->text_width, height = text->text_height;
+        create_text_request(cache, text, tdata);
+        if (width == text->text_width && height == text->text_height) continue;
+
+        slot->value_state.measured_width  = (arb_length){text->text_width,  text->text_width,  1.0f};
+        slot->value_state.measured_height = (arb_length){text->text_height, text->text_height, 1.0f};
+        slot->clean &= ~arb_invalidation_flag_width_measure;
+    }
+}
+
+// Definies function:
+// void PREFIX##_pass(arb_cache* cache, float delta_time)
+// Bottom-up; pull children reports -> own function -> flags; On change marks own later passes and report
+#define MEASURE_PASS(PREFIX, BIT, FLAG, NEXT_FLAG, FIELD, IGNORE_MIN, IGNORE_MAX, MAX_TO_MIN)    \
+static void PREFIX##_pass(arb_cache* cache, float delta_time) {                                 \
+    cache_slot** slots = cache->flatten_tree_slots; const size_t* subtrees = cache->flatten_tree_subtrees; \
+    for (size_t i = cache->flatten_tree_count; i-- > 0;) {                                      \
+        cache_slot* slot = slots[i];                                                            \
+        for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) {                         \
+            if (slots[c]->clean & invalidation_flag_bit_reported) continue;                     \
+            slots[c]->clean |= invalidation_flag_bit_reported;                                  \
+            slot->clean     &= ~FLAG;                                                           \
+        }                                                                                       \
+        if (slot->clean & BIT) continue;                                                        \
+\
+        arb_length* own  = &slot->value_state.FIELD;                                            \
+        arb_length  prev = *own;                                                                \
+        layout_call(cache, i, slot->key.node->type->PREFIX, delta_time);                        \
+        if (slot->key.node->flags & IGNORE_MIN) { own->min = 0;              own->flex = 1.0f; } \
+        if (slot->key.node->flags & IGNORE_MAX) { own->max = ARB_INF_LENGTH; own->flex = 1.0f; } \
+        if (slot->key.node->flags & MAX_TO_MIN) { own->max = own->min; }                        \
+        if (memcmp(&prev, own, sizeof prev)) slot->clean &= ~(NEXT_FLAG | invalidation_flag_bit_reported); \
+    }                                                                                           \
+}
+
+// Definies function:
+// void PREFIX##_pass(arb_cache* cache, float delta_time)
+// Top-down; clamp own given -> own function; Marks children whose given changed
+#define DISTRIBUTE_PASS(PREFIX, BIT, FLAG, GIVEN, MEASURED)                                     \
+static void PREFIX##_pass(arb_cache* cache, float delta_time) {                                 \
+    cache_slot** slots = cache->flatten_tree_slots; const size_t* subtrees = cache->flatten_tree_subtrees; \
+    for (size_t i = 0; i < cache->flatten_tree_count; i++) {                                    \
+        cache_slot* slot = slots[i];                                                            \
+        if (slot->clean & BIT) continue;                                                        \
+        slot->value_state.GIVEN = limit_length(slot->value_state.GIVEN, slot->value_state.MEASURED); \
+\
+        int* given = int_arena_push(cache, slot->value_child_count), *g = given;                \
+        for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) *g++ = slots[c]->value_state.GIVEN; \
+        layout_call(cache, i, slot->key.node->type->PREFIX, delta_time);                        \
+        for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) {                         \
+            if (slots[c]->value_state.GIVEN != *given++) slots[c]->clean &= ~FLAG;              \
+        }                                                                                       \
+        int_arena_pop(cache, slot->value_child_count);                                          \
+    }                                                                                           \
+}
+
+MEASURE_PASS(
+    width_measure, invalidation_flag_bit_width_measure, arb_invalidation_flag_width_measure, arb_invalidation_flag_width_distribute,
+    measured_width, arb_flag_ignore_min_width, arb_flag_ignore_max_width, arb_flag_set_max_to_min_width
+)
+
+DISTRIBUTE_PASS(
+    width_distribute, invalidation_flag_bit_width_distribute, arb_invalidation_flag_width_distribute, given_width, measured_width
+)
+
+MEASURE_PASS(
+    height_measure, invalidation_flag_bit_height_measure, arb_invalidation_flag_height_measure, arb_invalidation_flag_height_distribute,
+    measured_height, arb_flag_ignore_min_height, arb_flag_ignore_max_height, arb_flag_set_max_to_min_height
+)
+
+DISTRIBUTE_PASS(
+    height_distribute, invalidation_flag_bit_height_distribute, arb_invalidation_flag_height_distribute, given_height, measured_height
+)
+
+// Position pass, last layout pass - node is clean after, gates flags are consumed
+static void position_pass(arb_cache* cache, float delta_time) {
+    for (size_t i = 0; i < cache->flatten_tree_count; i++) {
+        cache_slot* slot = cache->flatten_tree_slots[i];
+        if (!(slot->clean & invalidation_flag_bit_position)) layout_call(cache, i, slot->key.node->type->position, delta_time);
+        slot->clean = arb_invalidation_flag_all | invalidation_flag_bit_reported;
+
+        if (slot->key.node->type != &arb_invalidation_type) continue;
+        const arb_invalidation_data* inv = flatten_tree_data(cache, i);
+        if (inv && inv->flag_consumable_ptr) *inv->flag_consumable_ptr = arb_invalidation_flag_none;
+    }
+}
+
+// ===========================
+// Render Pass
+// Issues rendering of ui primitives, yields input boxes for next update pass
+
+typedef struct render_frame {
+    size_t                  next;               // Next sibling index
+    size_t                  end;                // Siblings end index
+    arb_mat3x2              transform;          // Parent transform
+    int                     width, height;      // Parent dimensions
+    int                     clip_index;
+    short                   depth_index;
+    arb_node_update_func    update_handle;
+    arb_node_transform_func transform_handle;
+} render_frame;
+DEFINE_ARENA_FUNCS(render_frame, render_frame)
+
+static void render_pass(arb_cache* cache, float delta_time) {
+    *render_frame_arena_push(cache, 1) = (render_frame){
+        .end            = cache->flatten_tree_count ? 1 : 0,
+        .transform      = arb_mat3x2_identity(),
+        .width          = cache->resolution_x,
+        .height         = cache->resolution_y,
+        .clip_index     = -1
+    };
+
+    while (cache->arena_size) {
+        render_frame f = *render_frame_arena_pop(cache, 1);
+        if (f.next >= f.end) continue;
+
+        size_t                 i     = f.next;
+        cache_slot*            slot  = cache->flatten_tree_slots[i];
+        const arb_node*        node  = slot->key.node;
+        const void*            data  = flatten_tree_data(cache, i);
+        arb_node_layout_state* state = &slot->value_state;
+        storage_cache_slot*    stor  = cache->flatten_tree_storages[i];
+
+        // Continue siblings after node subtree
+        f.next += cache->flatten_tree_subtrees[i];
+        *render_frame_arena_push(cache, 1) = f;
+
+        // Children frame, change transform based on node's position and scale
+        render_frame c = f;
+        c.next      = i + 1;
+        c.end       = i + cache->flatten_tree_subtrees[i];
+        c.width     = state->given_width;
+        c.height    = state->given_height;
+        c.transform = arb_mat3x2_offset(c.transform, (float)state->hori_offset * 2 / cache->resolution_x, (float)state->vert_offset * 2 / cache->resolution_y);
+        c.transform = arb_mat3x2_scale (c.transform, f.width ? (float)c.width / f.width : 0.0f, f.height ? (float)c.height / f.height : 0.0f);
+
+        // Do transform if method provided, then transform call
+        arb_node_transform_func_arguments targs = {
+            .node_data      = data,
+            .storage_data   = safe_storage_slot_get_allocation(stor),
+            .resolution_x   = cache->resolution_x,
+            .resolution_y   = cache->resolution_y,
+            .delta_time     = delta_time,
+            .transform      = &c.transform,
+            .layout         = state
+        };
+        if (node->type->transform) node->type->transform(&targs);
+        if (node->type == &arb_transform_call_type && f.transform_handle) f.transform_handle(&targs);
+
+        // Push pinkbox request
+        arb_draw_request draw = {
+            .transform          = c.transform,
+            .clip_index         = f.clip_index,
+            .depth_index        = f.depth_index,
+            .layout             = state,
+            .is_box_not_text    = 1,
+            .box.data           = (arb_box_data){ .tint = ARB_HEX("#df04ba") }
+        };
+        if (node->flags & arb_flag_pink_box) draw_request_cache_push(cache, draw);
+
+        // Request box draw
+        if (node->type == &arb_box_type && data) {
+            draw.box.data = *(const arb_box_data*)data;
+            draw_request_cache_push(cache, draw);
+        }
+        // Request text draw
+        else if (node->type == &arb_text_type && data && ((const arb_text_data*)data)->style) {
+            const arb_text_style* style = ((const arb_text_data*)data)->style;
+            draw.is_box_not_text = 0;
+            draw.text.pointer    = &text_cache_hashmap_get(cache, slot->key)->allocation;
+            draw.text.size       = style->size;
+            draw.text.font       = style->font;
+            draw.text.tint       = style->tint;
+            draw.text.shader     = style->shader;
+            draw_request_cache_push(cache, draw);
+        }
+
+        // Yield input boxes
+        input_box ibox = {
+            .owner          = slot->key,
+            .slot           = slot,
+            .variable       = cache->flatten_tree_variables[i],
+            .storage        = stor,
+            .clip_index     = f.clip_index,
+            .depth_index    = f.depth_index,
+            .box_transform  = c.transform
+        };
+        if ((ibox.handle = node->type->update)) input_box_cache_push(cache, ibox);
+        if ((ibox.handle = node->type == &arb_input_call_type ? f.update_handle : NULL)) input_box_cache_push(cache, ibox);
+
+        // Children context
+        if (node->type == &arb_depth_type && data) {
+            c.depth_index += ((const arb_depth_data*)data)->depth_change;
+        }
+        else if (node->type == &arb_input_handle_type) {
+            c.update_handle = (arb_node_update_func)data;
+        }
+        else if (node->type == &arb_transform_handle_type) {
+            c.transform_handle = (arb_node_transform_func)data;
+        }
+
+        // Clipbox
+        if (node->flags & arb_flag_clipbox) c.clip_index = clipbox_request_cache_push(cache, (arb_clipbox_request){
+            .transform = c.transform, .parent = f.clip_index
+        });
+
+        *render_frame_arena_push(cache, 1) = c;
+    }
+}
+
+// ===========================
+// Sort Helpers
+
+// Helper for draw requests depth sorting : deepest first
+static inline int helper_draw_requests_greater_depth(const void* av, const void* bv) {
+    const arb_draw_request* a = (const arb_draw_request*)av; 
+    const arb_draw_request* b = (const arb_draw_request*)bv;
+    if (a->depth_index > b->depth_index) return -1;
+    if (a->depth_index < b->depth_index) return 1;
+    return 0;
+}
+
+// Helper for input boxes depth sorting : deepest first
+static inline int helper_input_boxes_greater_depth(const void* av, const void* bv) {
+    const input_box* a = (const input_box*)av; 
+    const input_box* b = (const input_box*)bv;
+    if (a->depth_index > b->depth_index) return -1;
+    if (a->depth_index < b->depth_index) return 1;
+    return 0;
+}
+
+// Helper for free requests compare with qsort
+// Have propery that NULL pointer are left at end
+static inline int helper_free_requests_compare_value(const void* av, const void* bv) {
+    const arb_text_free_request* a = (const arb_text_free_request*)av;
+    const arb_text_free_request* b = (const arb_text_free_request*)bv;
+    if ((uintptr_t)a->text_pointer > (uintptr_t)b->text_pointer) return -1;
+    if ((uintptr_t)a->text_pointer < (uintptr_t)b->text_pointer) return  1;
+    return 0;
 }
 
 // ===========================
@@ -1370,32 +1754,128 @@ arb_status arb_cache_update(
     // Clear output in case of early return
     *out_requests = (arb_requests){0};
 
+    // Resolution change forces full relayout
+    const invalidation_mask forced = (cache->resolution_x != resolution_x || cache->resolution_y != resolution_y)
+        ? arb_invalidation_flag_all : arb_invalidation_flag_none;
+
     // Emergency fallback
-    // May happen when growth in hashmap occurs, invalidating all pointers, then we redo everything
+    // May happen when hashmap or arena grows, invalidating all pointers, then we redo everything but first attempt part
     // May happen when allocation failed, then we opt-out
-    int setjmp_val = setjmp(cache->emergency);
-    if (setjmp_val == emergency_jump_flag_allocation_failure) {
+    volatile int redo = 0;
+    if (setjmp(cache->emergency) == emergency_jump_flag_allocation_failure) {
         return arb_status_allocation_failed;
     }
-    else if (setjmp_val == emergency_jump_flag_grow_occured) {
-        // Redo everyting as pointer became dangling
+
+    // First attempt - update UI, handle input; Text requests survive redo
+    if (!redo) {
+        redo = 1;
+        free_cached_text_alloc_requests(cache);
+        cache->resolution_x                 = resolution_x;
+        cache->resolution_y                 = resolution_y;
+        cache->text_free_requests_count     = 0;
+        update_pass(cache, input_state, delta_time);
     }
 
     // Init state
-    free_cached_text_alloc_requests(cache);
-    cache->resolution_x                 = resolution_x;
-    cache->resolution_y                 = resolution_y;
+    cache->arena_size                   = 0;
     cache->draw_requests_count          = 0;
-    cache->text_free_requests_count     = 0;
-    cache->text_alloc_requests_count    = 0;
     cache->clipbox_requests_count       = 0;
-    cache->input_boxes_count            = 0;    // HERE!
+    cache->input_boxes_count            = 0;
 
-    
-    update_pass(cache, input_state, delta_time);    // Update UI; Handle input
-    flatten_pass(cache, root, delta_time);          // Generate flat traversal order
+    // Generate flat traversal order
+    flatten_pass(cache, root, forced);
+
+    // Give root entire screen, will bound to desired at distribute
+    arb_node_layout_state empty = {0}, *root_state = cache->flatten_tree_count ? &cache->flatten_tree_slots[0]->value_state : &empty;
+    root_state->given_width  = resolution_x;
+    root_state->given_height = resolution_y;
+
     // Relayout UI
+    text_pass(cache);
+    width_measure_pass(cache, delta_time);
+    width_distribute_pass(cache, delta_time);
+    height_measure_pass(cache, delta_time);
+    height_distribute_pass(cache, delta_time);
+    position_pass(cache, delta_time);
+
     // Render and generate input boxes
+    render_pass(cache, delta_time);
+
+    // Sort render requests and input boxes by depth
+    stable_sort(cache->draw_requests, cache->draw_requests_count, sizeof(arb_draw_request), helper_draw_requests_greater_depth);
+    stable_sort(cache->input_boxes,   cache->input_boxes_count,   sizeof(input_box),        helper_input_boxes_greater_depth);
+
+    // Garbage collect dead cache entries
+    // If entry was not used in this frame, mark it free
+    // Do every 16 frames not to spend to much time on it
+    if (cache->frame_index % 16 == 0) {
+        cache_hashmap_garbage_collect(cache);
+        text_cache_hashmap_garbage_collect(cache);
+        storage_cache_hashmap_garbage_collect(cache);
+    }
+
+    // Pick next frame index
+    cache->frame_index++; if (cache->frame_index < LAST_FRAME_USED_FIRST) cache->frame_index = LAST_FRAME_USED_FIRST;
+
+    // Remove duplicate text_free_requests - those may appear when two diffent 
+    // branches IDIR to same text node (same node ptr, same instance ptr)
+    if (cache->text_free_requests_count > 1) qsort(  // Sort to put duplicated together
+        cache->text_free_requests, cache->text_free_requests_count, 
+        sizeof(arb_text_free_request), helper_free_requests_compare_value
+    );
+    size_t erased_requests = 0; for (size_t i = 1; i < cache->text_free_requests_count; i++) {
+        if (cache->text_free_requests[i-1].text_pointer == cache->text_free_requests[i].text_pointer) {
+            cache->text_free_requests[i-1].text_pointer = NULL; erased_requests++;
+        }
+    }
+    if (erased_requests) qsort(  // Sort to put NULLs at the end
+        cache->text_free_requests, cache->text_free_requests_count, 
+        sizeof(arb_text_free_request), helper_free_requests_compare_value
+    );
+
+    // Return upload access
+    *out_requests = (arb_requests){
+        .resolution_x        = cache->resolution_x,
+        .resolution_y        = cache->resolution_y,
+
+        .minimum_x           = root_state->measured_width.min,
+        .minimum_y           = root_state->measured_height.min,
+
+        .maximum_x           = root_state->measured_width.max,
+        .maximum_y           = root_state->measured_height.max,
+
+        .text_free_count     = cache->text_free_requests_count - erased_requests,
+        .text_free_requests  = cache->text_free_requests,
+
+        .text_alloc_count    = cache->text_alloc_requests_count,
+        .text_alloc_requests = cache->text_alloc_requests,
+
+        .clipboxes_count     = cache->clipbox_requests_count,
+        .clipboxes_requests  = cache->clipbox_requests,
+
+        .draws_count         = cache->draw_requests_count,
+        .draws_requests      = cache->draw_requests,
+    };
+
+    return arb_status_okay;
+}
+
+arb_status arb_cache_free_all_text(
+    arb_cache*          cache,
+    arb_requests*       out_requests
+) {
+    // Free all cached texts by using impossible value
+    unsigned char frame_index = cache->frame_index;
+    cache->text_free_requests_count = 0;
+    cache->frame_index = LAST_FRAME_USED_IMPOSIBLE;
+    text_cache_hashmap_garbage_collect(cache);
+    cache->frame_index = frame_index;
+
+    // Return access to text free requests
+    *out_requests = (arb_requests){
+        .text_free_count    = cache->text_free_requests_count,
+        .text_free_requests = cache->text_free_requests
+    };
 
     return arb_status_okay;
 }
