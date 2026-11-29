@@ -380,6 +380,7 @@ arb_node_layout_func_signature arb_overlay_position_func;
 
 // Sets instance pointer to own data value
 // Data shall be arbitrary pointer (or offset in current instance) to instance structure
+// Node identity is [node, instance]; Identity reached twice in a frame is skipped with its subtree
 extern const arb_type arb_instance_type;
 
 // Storage type
@@ -958,6 +959,7 @@ typedef struct cache_slot {
     node_stable_index       key;
     unsigned char           last_frame_used;
     invalidation_mask       clean;              // Passes not requiring rerun; 0 on new slot
+    size_t                  flatten_index;      // Position in current flatten tree; Detects identity reached twice
     size_t                  value_child_count;
     arb_node_layout_state   value_state;
 } cache_slot;
@@ -1386,14 +1388,14 @@ static void* safe_storage_slot_get_allocation(storage_cache_slot* slot);
 static inline const void* get_node_data(
     const arb_node* node, const char* instance, const void* variable, storage_cache_slot* storage
 ) {
-    const void* data = NULL;
-
-    // 1) Dispatch data by source
-    size_t offset = (size_t)node->data;
-    if      (node->flags & arb_flag_variable_data)  data = (const char*)variable + offset;
-    else if (node->flags & arb_flag_instanced_data) data = (const char*)instance + offset;
-    else if (node->flags & arb_flag_storaged_data)  data = (const char*)safe_storage_slot_get_allocation(storage) + offset;
-    else                                            data = node->data;
+    // 1) Dispatch data by source; Offset into missing source is NULL
+    const char* base   = NULL;
+    size_t      offset = (size_t)node->data;
+    if      (node->flags & arb_flag_variable_data)  base = variable;
+    else if (node->flags & arb_flag_instanced_data) base = instance;
+    else if (node->flags & arb_flag_storaged_data)  base = safe_storage_slot_get_allocation(storage);
+    else                                            { base = node->data; offset = 0; }
+    const void* data = base ? base + offset : NULL;
 
     // 2) If indirected, walk one more pointer
     if (node->flags & arb_flag_indirected_data && data) data = *((void**)data); 
@@ -1595,13 +1597,20 @@ static void flatten_pass(
             continue;
         }
 
+        // Identity reached twice in frame is skipped with its subtree; Skipped single child still ends siblings
+        const arb_node* node         = f.node++;
+        cache_slot*     slot         = cache_hashmap_get(cache, (node_stable_index){node, f.instance});
+        int             is_duplicate = slot->flatten_index < cache->flatten_tree_count
+            && cache->flatten_tree_slots[slot->flatten_index] == slot;
+        if (is_duplicate && !array) f.node = NULL;
+
         // Continue siblings after node subtree
-        const arb_node* node = f.node++; f.count++;
+        f.count += !is_duplicate;
         *flatten_frame_arena_push(cache, 1) = f;
+        if (is_duplicate) continue;
 
         // Visit node
-        cache_slot* slot  = cache_hashmap_get(cache, (node_stable_index){node, f.instance});
-        size_t      index = cache->flatten_tree_count;
+        size_t index = slot->flatten_index = cache->flatten_tree_count;
         flatten_tree_cache_push(cache, slot, f.storage, f.variable);
         slot->clean &= ~(f.scope | forced);
 
@@ -1677,7 +1686,7 @@ static void text_pass(arb_cache* cache) {
 
         slot->value_state.measured_width  = (arb_length){text->text_width,  text->text_width,  1.0f};
         slot->value_state.measured_height = (arb_length){text->text_height, text->text_height, 1.0f};
-        slot->clean &= ~arb_invalidation_flag_width_measure;
+        slot->clean &= ~(arb_invalidation_flag_width_measure | invalidation_flag_bit_reported);
     }
 }
 
@@ -2040,6 +2049,9 @@ arb_status arb_cache_update(
 ) {
     // Clear output in case of early return
     *out_requests = (arb_requests){0};
+
+    // Nothing to render on empty screen (minimized window); Frame index is kept, so no slot ages
+    if (resolution_x <= 0 || resolution_y <= 0) return arb_status_okay;
 
     // Resolution change forces full relayout
     const invalidation_mask forced = (cache->resolution_x != resolution_x || cache->resolution_y != resolution_y)
@@ -2515,7 +2527,7 @@ static void row_width_distribute(const arb_node_layout_func_arguments* args) {
     // Divide extra space
     int left_width = args->node_state->given_width - used_width;
     if (left_width < 0) left_width = 0;
-    while (left_width) {
+    while (left_width && flexsum > 0.0f) {
         float next_flexsum = 0.0f;
         int   partitioned  = 0;
         
@@ -2626,7 +2638,7 @@ static void column_height_distribute(const arb_node_layout_func_arguments* args)
     // Divide extra space
     int left_height = args->node_state->given_height - used_height;
     if (left_height < 0) left_height = 0;
-    while (left_height) {
+    while (left_height && flexsum > 0.0f) {
         float next_flexsum = 0.0f;
         int   partitioned  = 0;
 
@@ -2718,12 +2730,12 @@ static void button_cursor_func(const arb_node_update_func_arguments* args) {
         stor->pressed = 1;
         stor->current = *style->pressed_style;
         if (target->on_clicked) target->on_clicked(target->payload);
-        crr.left_down = 0;
+        args->mutable->cursor.left_down = 0;
     }
     else if (crr.left_down && stor->pressed) {    // held
         stor->current = *style->pressed_style;
         if (target->on_held) target->on_held(target->payload);
-        crr.left_down = 0;
+        args->mutable->cursor.left_down = 0;
     }
     else if (just_released && stor->pressed) {   // released
         stor->pressed = 0;
@@ -2748,6 +2760,7 @@ const arb_node arb_button_structure[] = {
 
 typedef struct scrollbox_storage {
     int position;
+    int is_during_drag;
     int handle_drag;
     int display_pixels;
     int content_pixels;
@@ -2876,7 +2889,7 @@ static void vertical_scrollbox_handle_cursor_func(const arb_node_update_func_arg
     int left_pressed = args->mutable->cursor.left_down;
     if (left_pressed) {
         int cursor_y = args->mutable->cursor.position_y;
-        if (stor->handle_drag != -1) {                         // Was dragged
+        if (stor->is_during_drag) {                            // Was dragged
             int pixels_change = stor->handle_drag - cursor_y;  // Calculate pixel movement within handle
             float ratio = stor->display_pixels ? (float)stor->content_pixels / stor->display_pixels : 0.0f;
             pixels_change = (int)(pixels_change * ratio);
@@ -2891,11 +2904,12 @@ static void vertical_scrollbox_handle_cursor_func(const arb_node_update_func_arg
             int c_left_pressed = args->mutable->cursor.left_down;
             int p_left_pressed = args->previous->cursor.left_down;
             if (!(c_left_pressed && !p_left_pressed)) return; // Avoid accidental drag, require new click inside handle    
+            stor->is_during_drag = 1;
             stor->handle_drag = cursor_y;
             args->mutable->cursor.left_down = 0;   // Consume left click
         }
     }
-    else stor->handle_drag = -1;
+    else stor->is_during_drag = 0;
 }
 
 // Special type to apply handle transform and receive cursor events
@@ -3072,7 +3086,7 @@ static void horizontal_scrollbox_handle_cursor_func(const arb_node_update_func_a
     int left_pressed = args->mutable->cursor.left_down;
     if (left_pressed) {
         int cursor_x = args->mutable->cursor.position_x;
-        if (stor->handle_drag != -1) {                         // Was dragged
+        if (stor->is_during_drag) {                            // Was dragged
             int pixels_change = stor->handle_drag - cursor_x;  // Calculate pixel movement within handle
             float ratio = stor->display_pixels ? (float)stor->content_pixels / stor->display_pixels : 0.0f;
             pixels_change = (int)(pixels_change * ratio);
@@ -3087,11 +3101,12 @@ static void horizontal_scrollbox_handle_cursor_func(const arb_node_update_func_a
             int c_left_pressed = args->mutable->cursor.left_down;
             int p_left_pressed = args->previous->cursor.left_down;
             if (!(c_left_pressed && !p_left_pressed)) return; // Avoid accidental drag, require new click inside handle    
+            stor->is_during_drag = 1;
             stor->handle_drag = cursor_x;
             args->mutable->cursor.left_down = 0;   // Consume left click
         }
     }
-    else stor->handle_drag = -1;
+    else stor->is_during_drag = 0;
 }
 
 // Special type to apply handle transform and receive cursor events
