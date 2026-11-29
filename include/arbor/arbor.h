@@ -7,6 +7,7 @@ This file implements arbor ui system.
 Code info:
 - arb prefix
 - ARBOR_IMPL macro to build
+- C11 (MSVC: /std:c11)
 
 ----------------------------------------------------------------
 Usage: See dedicated documentation
@@ -49,28 +50,25 @@ void arb_injection_text_layout(
     arb_text_stop**         out_stops           // Caret stops malloc'ated array, see arb_text_stop; NULL if not requested
 );
 
-// Clipboard - any data, format is a MIME type: "text/plain;charset=utf-8", "image/png", "application/x-myapp-node", ...
-// Arbor itself uses ARB_CLIPBOARD_TEXT only
+// Clipboard - any data, format is a MIME type: 
+// "text/plain;charset=utf-8", "image/png", "application/x-myapp-node", ...
+// As for today, Arbor itself uses ARB_CLIPBOARD_TEXT only
 #define ARB_CLIPBOARD_TEXT "text/plain;charset=utf-8"
 
 // Puts data on clipboard, data is copied and need not be terminated
 // append == 0 replaces clipboard content; append == 1 adds another format of the same content
-void        arb_injection_clipboard_set(const char* format, const void* data, size_t bytes, int append);
+void arb_injection_clipboard_set(const char* format, const void* data, size_t bytes, int append);
 
 // Clipboard content in MIME format, NULL if not available
 // Valid until next clipboard call or arb_cache_update; Text is not guaranteed to be terminated
 const void* arb_injection_clipboard_get(const char* format, size_t* bytes);
 
-// Undo - client owned stack; Arbor components push undoable operations, client calls them back
-// Step = op with merge == 0 followed by ops with merge == 1
-// Undo: apply ops newest first until one with merge == 0 is applied; Redo: oldest first, whole step
-
 // Reverts (undo = 1) or reapplies (undo = 0) operation; data is client copy of pushed data, bytes its size
 typedef void(arb_undo_func_signature)(size_t bytes, const void* data, char undo);
 typedef arb_undo_func_signature* arb_undo_func;
 
-// Pushes operation onto client stack; 
-// Operations reference their sources, keep them alive while stored
+// Pushes operation onto client undo/redo stack; 
+// Operations reference their sources; keep them alive while stored
 void arb_injection_undo_push(
     arb_undo_func   apply,      // Call with copied data to undo or redo
     const void*     data,       // Payload, valid only during push; Plain bytes - copy to memory of any alignment
@@ -332,8 +330,8 @@ typedef struct arb_type {
 typedef enum arb_flag {
     arb_flag_none                   = 0,
     arb_flag_variable_data          = 1 << 0,   // This node data = cache variable, see arb_variable_type
-    arb_flag_instanced_data         = 1 << 1,   // This node data = instance + data_offset, prioritized over arb_flag_storaged_data
-    arb_flag_storaged_data          = 1 << 2,   // This node data = storage  + data_offset 
+    arb_flag_instanced_data         = 1 << 1,   // This node data = instance + offset, prioritized over arb_flag_storaged_data
+    arb_flag_storaged_data          = 1 << 2,   // This node data = storage  + offset
     arb_flag_indirected_data        = 1 << 3,   // (After other data flags) This node data = *(node data pointer as double pointer)
     arb_flag_ignore_min_width       = 1 << 4,   // Min width  of this node is set to 0
     arb_flag_ignore_min_height      = 1 << 5,   // Min height of this node is set to 0
@@ -346,12 +344,9 @@ typedef enum arb_flag {
 } arb_flag;
 
 typedef struct arb_node {
-    const arb_type* type;
-    uint32_t        flags;
-    union {
-        const void*  data;
-        size_t       data_offset;
-    };
+    const arb_type* type;   // Node type
+    uint32_t        flags;  // arb_flag bitfield
+    const void*     data;   // Data pointer; Offset as pointer with offset data flags, read as (size_t)data
 } arb_node;
 
 // ===========================
@@ -391,11 +386,15 @@ extern const arb_type arb_instance_type;
 // Creates an owned storage memory of size uint64(data)
 // This storage pointer will be passed to all children functions
 // May be used to add mutable state to UI elements (eg. button "pressed" state)
+// Storage lives while node is in the tree; Zeroed when node returns after a frame of absence
+// State that must survive hiding belongs in client memory (targets)
 extern const arb_type arb_storage_type;
 
 // Layout-rebuild gate for the subtree - children layout will only
 // be rebuilt if invalidation node was marked with a proper dirty flag
-// No data, single child
+// Nodes appearing, disappearing or changing children count are detected without flag;
+// Reordering children that were all present last frame is not - flag the gate
+// Data is arb_invalidation_data, single child
 extern const arb_type arb_invalidation_type;
 typedef enum arb_invalidation_flag {
     arb_invalidation_flag_text              = 63,
@@ -688,46 +687,46 @@ typedef struct arb_text_editor_data {
 // ===========================
 // Node Shortcuts
 
-// Shortcut node creation: type, flags, data
-#define ARB_NODE(argtype, argflags, ...) (arb_node){ \
-    .type  = (&argtype),    \
-    .flags = (argflags),    \
-    .data_offset  = (size_t)(__VA_ARGS__)  \
+// Shortcut node creation: type, flags, data (pointer, or offset / size integer)
+#define ARB_NODE(argtype, argflags, ...) {          \
+    .type  = (&argtype),                            \
+    .flags = (argflags),                            \
+    .data  = (const void*)(__VA_ARGS__)             \
 }
 
 // Uniform padding (value, value, flex 0) node
-#define ARB_PADD(value)  (arb_node){   \
+#define ARB_PADD(value) {                           \
     .type  = &arb_padding_type,                     \
     .data  = &(arb_padding_data){                   \
-        .top    = (arb_length){value, value, 0},    \
-        .bottom = (arb_length){value, value, 0},    \
-        .left   = (arb_length){value, value, 0},    \
-        .right  = (arb_length){value, value, 0},    \
+        .top    = {value, value, 0},                \
+        .bottom = {value, value, 0},                \
+        .left   = {value, value, 0},                \
+        .right  = {value, value, 0},                \
     },                                              \
 }
 
 // Indirect node shortcut
-#define ARB_IDIR(argchild) (arb_node){  \
-    .type   = &arb_indirect_type,       \
-    .data   = (void*)(argchild)         \
+#define ARB_IDIR(argchild) {                        \
+    .type  = &arb_indirect_type,                    \
+    .data  = (const void*)(argchild)                \
 }
 
 // Instance node shortcut, data
-#define ARB_INST(...) (arb_node){       \
-    .type   = &arb_instance_type,       \
-    .data   = (__VA_ARGS__)             \
+#define ARB_INST(...) {                             \
+    .type  = &arb_instance_type,                    \
+    .data  = (__VA_ARGS__)                          \
 }
 
 // Local indirect to inlined array
-#define ARB_ELEM(...) (arb_node){   \
-    .type   = &arb_indirect_type,   \
-    .data   = (arb_node[]){         \
-        __VA_ARGS__                 \
-    }                               \
+#define ARB_ELEM(...) {                             \
+    .type  = &arb_indirect_type,                    \
+    .data  = (arb_node[]){                          \
+        __VA_ARGS__                                 \
+    }                                               \
 }
 
 // Sentinel value to mark array end
-#define ARB_LAST (arb_node){.type = NULL, .data = NULL}
+#define ARB_LAST {.type = NULL, .data = NULL}
 
 // ===========================
 // Requests
@@ -845,12 +844,13 @@ arb_status arb_cache_free_all_text(
 
 /* 
     Implementation Notes:
-    1 - last_frame_used values reference
-        last_frame_used is used to clear hashmap from dead nodes
+    * last_frame_used values reference; Used to clear hashmap from dead nodes
     0     - empty cell
     1     - imposible value, to force garbage collection on all
     2     - tombstone
     3-255 - rendered at frame of index
+    * slot not used in previous frame is revived as new (HASHMAP_SLOT_REVIVE),
+        so cache state is reseted every time node disappers from the tree
 */
 
 #define LAST_FRAME_USED_EMPTY      0
@@ -1003,6 +1003,7 @@ struct arb_cache {
     int                     resolution_x;
     int                     resolution_y;
     unsigned char           frame_index;
+    unsigned char           prev_frame_index;
 
     // Emergency jump to update function
     // Return with emergency_jump_flag flag
@@ -1130,6 +1131,7 @@ static size_t hash_key(node_stable_index key) {
 // SLOT_TYPE* PREFIX##_hashmap_get              (arb_cache* cache, node_stable_index key)
 // void       PREFIX##_hashmap_garbage_collect  (arb_cache* cache) 
 // Define HASHMAP_SLOT_DESTRUCTOR(slot ptr) to set garbage collector slot free method
+// Define HASHMAP_SLOT_REVIVE(slot ptr) to reset slot found after a frame of absence
 #define DEFINE_HASHMAP_FUNCS(PREFIX, SLOT_TYPE, SLOTS_FIELD, CAP_FIELD, FILL_FIELD) \
 \
 static SLOT_TYPE* PREFIX##_hashmap_get                                          \
@@ -1188,7 +1190,11 @@ static SLOT_TYPE* PREFIX##_hashmap_get(                                         
         }                                                                       \
         else if (                                                               \
             slot->key.node == key.node && slot->key.instance == key.instance    \
-        ) { slot->last_frame_used = cache->frame_index; return slot; }          \
+        ) {                                                                     \
+            if (time != cache->frame_index && time != cache->prev_frame_index)  \
+                HASHMAP_SLOT_REVIVE(slot);  /* Absent last frame - as new */    \
+            slot->last_frame_used = cache->frame_index; return slot;            \
+        }                                                                       \
 \
         idx = (idx + 1) & mask;                                                 \
     }                                                                           \
@@ -1208,10 +1214,12 @@ static void PREFIX##_hashmap_garbage_collect(arb_cache* cache) {                
     }                                                                           \
 }
 
-// Cache slots hashmap
+// Cache slots hashmap; Revived slot keeps values, but all passes rerun
 #define HASHMAP_SLOT_DESTRUCTOR(slot_ptr)
+#define HASHMAP_SLOT_REVIVE(slot_ptr) { slot_ptr->clean = 0; }
 DEFINE_HASHMAP_FUNCS(cache, cache_slot, cache_slots, cache_capacity, cache_fill); 
 #undef HASHMAP_SLOT_DESTRUCTOR
+#undef HASHMAP_SLOT_REVIVE
 
 // Text cache slots hashmaps
 static int text_free_request_cache_push(arb_cache*, arb_text_free_request);
@@ -1220,15 +1228,22 @@ static int text_free_request_cache_push(arb_cache*, arb_text_free_request);
     free(slot_ptr->stops); slot_ptr->stops = NULL; slot_ptr->stops_count = 0;                                     \
 }
 
+// Revived text is rebuilt; Old allocation is freed by create_text_request
+#define HASHMAP_SLOT_REVIVE(slot_ptr) { slot_ptr->last_frame_rebuild = 0; }
+
 DEFINE_HASHMAP_FUNCS(text_cache, text_cache_slot, text_cache_slots, text_cache_capacity, text_cache_fill);
 #undef HASHMAP_SLOT_DESTRUCTOR
+#undef HASHMAP_SLOT_REVIVE
 
-// Storage cache slots hashmap
+// Storage cache slots hashmap; Revived storage is zeroed, it may hold pointers copied in a past frame
 #define HASHMAP_SLOT_DESTRUCTOR(slot_ptr) \
     { free(slot_ptr->allocation); }
+#define HASHMAP_SLOT_REVIVE(slot_ptr) \
+    { if (slot_ptr->allocation) memset(slot_ptr->allocation, 0, slot_ptr->bytes); }
 
 DEFINE_HASHMAP_FUNCS(storage_cache, storage_cache_slot, storage_cache_slots, storage_cache_capacity, storage_cache_fill);
 #undef HASHMAP_SLOT_DESTRUCTOR
+#undef HASHMAP_SLOT_REVIVE
 
 // ===========================
 // Cache dynamic arrays
@@ -1374,9 +1389,10 @@ static inline const void* get_node_data(
     const void* data = NULL;
 
     // 1) Dispatch data by source
-    if      (node->flags & arb_flag_variable_data)  data = (const char*)variable + node->data_offset;
-    else if (node->flags & arb_flag_instanced_data) data = (const char*)instance + node->data_offset;
-    else if (node->flags & arb_flag_storaged_data)  data = (const char*)safe_storage_slot_get_allocation(storage) + node->data_offset;
+    size_t offset = (size_t)node->data;
+    if      (node->flags & arb_flag_variable_data)  data = (const char*)variable + offset;
+    else if (node->flags & arb_flag_instanced_data) data = (const char*)instance + offset;
+    else if (node->flags & arb_flag_storaged_data)  data = (const char*)safe_storage_slot_get_allocation(storage) + offset;
     else                                            data = node->data;
 
     // 2) If indirected, walk one more pointer
@@ -1407,7 +1423,7 @@ static inline storage_cache_slot* storage_cache_hashmap_get_with_alloc(
     arb_cache* cache, node_stable_index index, const void* variable, storage_cache_slot* storage
 ) {
     storage_cache_slot* slot = storage_cache_hashmap_get(cache, index);
-    uint64_t bytes = (uint64_t)(get_node_data(index.node, index.instance, variable, storage));
+    uint64_t bytes = (uint64_t)(uintptr_t)(get_node_data(index.node, index.instance, variable, storage));
     if (slot->bytes != bytes) {
         // 0 bytes realloc case
         if (bytes == 0) {
@@ -2087,6 +2103,7 @@ arb_status arb_cache_update(
     }
 
     // Pick next frame index
+    cache->prev_frame_index = cache->frame_index;
     cache->frame_index++; if (cache->frame_index < LAST_FRAME_USED_FIRST) cache->frame_index = LAST_FRAME_USED_FIRST;
 
     // Remove duplicate text_free_requests - those may appear when two diffent 
@@ -2156,7 +2173,7 @@ arb_status arb_cache_free_all_text(
 // ===========================
 // Types helper
 
-#define box_behavior_type (arb_type){                           \
+#define box_behavior_type {                                     \
     .array_child        = 0,                                    \
     .width_measure      = arb_overlay_width_measure_func,       \
     .width_distribute   = arb_overlay_width_distribute_func,    \
@@ -2245,7 +2262,7 @@ const arb_type arb_box_type = box_behavior_type;
 // ===========================
 // Text type
 // This type is specially handled in pass implementation
-const arb_type arb_text_type = (arb_type){0};   // No functions
+const arb_type arb_text_type = {0};   // No functions
 
 // ===========================
 // Cursor handle type
@@ -2903,7 +2920,7 @@ const arb_node vertical_scrollbox_handle[] = {
     // Require handle width
     ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
         .flag  = arb_sizebox_overwrite_all_width,
-        .width = (arb_length){16, 16, 1}
+        .width = {16, 16, 1}
     }),
     // Handle node, data = scrollbox data itself
     ARB_NODE(vertical_scrollbox_handle_type, arb_flag_instanced_data, 0),
@@ -2920,13 +2937,13 @@ const arb_node arb_vertical_scrollbox_structure[] = {
     // Storage for state
     ARB_NODE(arb_storage_type, arb_flag_none, sizeof(scrollbox_storage)),
     // Clipbox
-    ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_height, &(arb_box_data){.tint = ARB_HEX("#00000000")}),
+    ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_height, &(arb_box_data){.tint = {0, 0, 0, 0}}),
     // Scroll input
     ARB_NODE(arb_input_handle_type, arb_flag_none, vertical_scrollbox_scroll_cursor_func),
     ARB_NODE(arb_input_call_type, arb_flag_instanced_data, 0), // Call with scrollbox data
     // Row - content/handle
     ARB_NODE(arb_row_type, arb_flag_none, &(arb_row_data){
-        .spacing        = (arb_length){16, ARB_INF_LENGTH, ARB_EPS_FLEX},
+        .spacing        = {16, ARB_INF_LENGTH, ARB_EPS_FLEX},
         .vertical_align = 0.5
     }),
     ARB_IDIR(vertical_scrollbox_main_body),
@@ -3099,7 +3116,7 @@ const arb_node horizontal_scrollbox_handle[] = {
     // Require handle height
     ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
         .flag   = arb_sizebox_overwrite_all_height,
-        .height = (arb_length){16, 16, 1}
+        .height = {16, 16, 1}
     }),
     // Handle node, data = scrollbox data itself
     ARB_NODE(horizontal_scrollbox_handle_type, arb_flag_instanced_data, 0),
@@ -3116,13 +3133,13 @@ const arb_node arb_horizontal_scrollbox_structure[] = {
     // Storage for state
     ARB_NODE(arb_storage_type, arb_flag_none, sizeof(scrollbox_storage)),
     // Clipbox
-    ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_width, &(arb_box_data){.tint = ARB_HEX("#00000000")}),
+    ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_width, &(arb_box_data){.tint = {0, 0, 0, 0}}),
     // Scroll input
     ARB_NODE(arb_input_handle_type, arb_flag_none, horizontal_scrollbox_scroll_cursor_func),
     ARB_NODE(arb_input_call_type, arb_flag_instanced_data, 0), // Call with scrollbox data
     // Column - content/handle
     ARB_NODE(arb_column_type, arb_flag_none, &(arb_column_data){
-        .spacing          = (arb_length){16, ARB_INF_LENGTH, ARB_EPS_FLEX},
+        .spacing          = {16, ARB_INF_LENGTH, ARB_EPS_FLEX},
         .horizontal_align = 0.5
     }),
     ARB_IDIR(horizontal_scrollbox_main_body),
@@ -3229,23 +3246,30 @@ static void float_slider_transform_func(const arb_node_transform_func_arguments*
     }
 }
 
+static const arb_node float_slider_fill[] = {
+    // Transform fill according to percent
+    ARB_NODE(arb_transform_handle_type, arb_flag_none, float_slider_transform_func),
+    ARB_NODE(arb_transform_call_type, arb_flag_instanced_data, 0),
+    // Fill box taking all dim
+    ARB_NODE(
+        arb_box_type,
+        arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_storaged_data,
+        offsetof(float_slider_storage, current_style)
+    ),
+    ARB_LAST
+};
+
 const arb_node arb_float_slider_structure[] = {
     // Push storage
     ARB_NODE(arb_storage_type, arb_flag_none, sizeof(float_slider_storage)),
     // Input field taking entire slider space (possibly bigger than the value box)
     ARB_NODE(arb_input_handle_type, arb_flag_none, float_slider_cursor_func),
     ARB_NODE(arb_input_call_type, arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_instanced_data, 0),
-    // Transform slider according to percent
-    ARB_NODE(arb_transform_handle_type, arb_flag_none, float_slider_transform_func),
-    ARB_NODE(arb_transform_call_type, arb_flag_instanced_data, 0),
-    // Slider box taking all dim
-    ARB_NODE(
-        arb_box_type, 
-        arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_storaged_data, 
-        offsetof(float_slider_storage, current_style)
-    ),
-    // Jump to child
-    ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_float_slider_data, child))
+    // Fill below, child above; Child is not scaled with fill
+    ARB_NODE(arb_overlay_type, arb_flag_none, 0),
+    ARB_IDIR(float_slider_fill),
+    ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_float_slider_data, child)),
+    ARB_LAST
 };
 
 // ===========================
