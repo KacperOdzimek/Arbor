@@ -27,6 +27,14 @@ static const arb_box_data scroll_pressed = {
     .tint = ARB_HEX("#d5c2c2")
 };
 
+static const arb_box_data caret_style = {
+    .tint = ARB_HEX("#f2f4f6")
+};
+
+static const arb_box_data selection_style = {
+    .tint = ARB_HEX("#3d6fb380")
+};
+
 static const arb_scrollbox_style scrollbox_style = {
     .default_style = &scroll_default,
     .hovered_style = &scroll_hovered,
@@ -56,37 +64,41 @@ static arb_text_style text_style = {
     .size = 18, .font = "assets/roboto.ttf", .tint = ARB_HEX("#f2f4f6"),
 };
 
-static arb_invalidation_flag font_invalidator = arb_invalidation_flag_none;
+static arb_text_editor_target editor_target = {
+    .text             = BUF,
+    .capacity         = BUF_BYTES,
+    .growable         = 0
+};
 
 void frame() {
-    if (text_style.size != (int)font_size) {
-        text_style.size = (int)font_size;
-        font_invalidator = arb_invalidation_flag_text;
+    if (text_style.size != (unsigned int)font_size) {
+        text_style.size = (unsigned int)font_size;
+        editor_target.invalid = arb_invalidation_flag_text; // Style changed in place - relayout
     }
-};
+}
 
 void initial_size(int* width, int* height) {
     *width = 500; *height = 400; // Window Dims
 }
-void init()  {};
-void term()  {};
+void init()  {}
+void term()  {}
 
 // Structure
 
 static const arb_node typing_box[] = {
     ARB_NODE(arb_box_type, arb_flag_none, &border_style),
     ARB_PADD(8),
-    ARB_INST(&(arb_fixed_text_box_data){
-        .style = &(arb_fixed_text_box_style){
-            .style = &text_style
+    ARB_INST(&(arb_text_editor_data){
+        .style = &(arb_text_editor_style){
+            .text        = &text_style,
+            .highlight   = &selection_style,
+            .caret       = &caret_style,
+            .caret_width = 2,
+            .multiline   = 1
         },
-        .target = &(arb_fixed_text_box_target){
-            .bytes = BUF_BYTES,
-            .text  = BUF
-        },
-        .invalid = &font_invalidator
+        .target = &editor_target
     }),
-    ARB_IDIR(arb_fixed_text_box_structure)
+    ARB_IDIR(arb_text_editor_structure)
 };
 
 static const arb_node hori_scroll[] = {

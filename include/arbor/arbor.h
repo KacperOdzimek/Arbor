@@ -25,13 +25,58 @@ Usage: See dedicated documentation
 // Implementation Injections - User define those functions
 
 typedef struct arb_text_data arb_text_data;
+
+// Caret stop - place where a caret may stand, emitted by text layout injection
+// Emit a stop at every grapheme boundary of every visual line, including line start and line end (before '\n')
+// Sorted by byte, lines top to bottom; Always at least one stop (empty text: byte 0, x 0, y 0)
+typedef struct arb_text_stop {
+    size_t          byte;       // Byte offset in laid text
+    int             x, y;       // Caret top, pixels from text top-left
+    int             height;     // Line height pixels
+} arb_text_stop;
+
+// Lays out text; Called only when text node is invalidated
+// Caret stops are requested only for texts with a selection (out_stops != NULL)
 void arb_injection_text_layout(
     const arb_text_data*    text_data,          // Laid text pointer and style
+    size_t                  length,             // Peek limit - bytes of text_data->text to lay out, never read past
     int                     width_constrain,    // Given text block width, 0 == unlimited width
     size_t*                 out_count,          // Out count of glyphs
     void**                  out_glyphs,         // Glyphs malloc'ated array, shall be NULL if count == 0
     int*                    out_width,          // Out pixel width of text box
-    int*                    out_height          // Out pixel height of text box
+    int*                    out_height,         // Out pixel height of text box
+    size_t*                 out_stops_count,    // Out count of caret stops; NULL if not requested
+    arb_text_stop**         out_stops           // Caret stops malloc'ated array, see arb_text_stop; NULL if not requested
+);
+
+// Clipboard - any data, format is a MIME type: "text/plain;charset=utf-8", "image/png", "application/x-myapp-node", ...
+// Arbor itself uses ARB_CLIPBOARD_TEXT only
+#define ARB_CLIPBOARD_TEXT "text/plain;charset=utf-8"
+
+// Puts data on clipboard, data is copied and need not be terminated
+// append == 0 replaces clipboard content; append == 1 adds another format of the same content
+void        arb_injection_clipboard_set(const char* format, const void* data, size_t bytes, int append);
+
+// Clipboard content in MIME format, NULL if not available
+// Valid until next clipboard call or arb_cache_update; Text is not guaranteed to be terminated
+const void* arb_injection_clipboard_get(const char* format, size_t* bytes);
+
+// Undo - client owned stack; Arbor components push undoable operations, client calls them back
+// Step = op with merge == 0 followed by ops with merge == 1
+// Undo: apply ops newest first until one with merge == 0 is applied; Redo: oldest first, whole step
+
+// Reverts (undo = 1) or reapplies (undo = 0) operation; data is client copy of pushed data, bytes its size
+typedef void(arb_undo_func_signature)(size_t bytes, const void* data, char undo);
+typedef arb_undo_func_signature* arb_undo_func;
+
+// Pushes operation onto client stack; 
+// Operations reference their sources, keep them alive while stored
+void arb_injection_undo_push(
+    arb_undo_func   apply,      // Call with copied data to undo or redo
+    const void*     data,       // Payload, valid only during push; Plain bytes - copy to memory of any alignment
+    size_t          bytes,      // Payload size
+    const void*     source,     // Changed object identity (editor target, slider value); Never dereference
+    int             merge       // Same step as previous op - honor only if stack top has same source
 );
 
 // ===========================
@@ -138,8 +183,30 @@ typedef struct arb_cursor_state {
     float                   scroll_delta;
 } arb_cursor_state;
 
+// Keys - printable keys are their uppercase ASCII ('A', '1'), specials below
+typedef enum arb_key {
+    arb_key_left = 256, arb_key_right, arb_key_up, arb_key_down,
+    arb_key_home, arb_key_end, arb_key_backspace, arb_key_delete,
+    arb_key_enter, arb_key_tab, arb_key_escape,
+} arb_key;
+
+// Modifiers - platform layer maps physical keys to meaning
+typedef enum arb_key_mod {
+    arb_key_mod_shift    = 1 << 0,
+    arb_key_mod_shortcut = 1 << 1,  // Ctrl on Windows/Linux, Cmd on macOS
+    arb_key_mod_word     = 1 << 2,  // Ctrl on Windows/Linux, Alt on macOS
+} arb_key_mod;
+
+typedef struct arb_key_event {
+    uint32_t                key;                // arb_key or uppercase ASCII; 0 for text event
+    uint32_t                mods;               // arb_key_mod flags
+    const char*             text;               // Text event NULL-terminated utf8, typed characters
+} arb_key_event;
+
 typedef struct arb_typewriter_state {
-    const char*             utf8_input;         // NULL-terminated utf8 sequence - flattened text input
+    uint32_t                mods;               // Currently held arb_key_mod flags
+    size_t                  events_count;       // Events count
+    const arb_key_event*    events;             // Frame key and text events, in order, including key repeats
 } arb_typewriter_state;
 
 typedef struct arb_input_state {
@@ -163,6 +230,7 @@ typedef struct arb_node_layout_state {
 // Functions Typedefs
 
 typedef struct arb_node_update_func_arguments {
+    const arb_cache*                cache;              // Cache, for queries
     const void*                     node_data;          // Node data
     void*                           storage_data;       // Storage data
     int                             resolution_x;       // Resolution width pixels
@@ -386,15 +454,40 @@ typedef struct arb_text_style {
     arb_color       tint;       // Text color modyficator
     uint32_t        shader;     // Shader effect index
 } arb_text_style;
-typedef struct arb_text_caret {
-    size_t          count;      // Carets count
-    const size_t*   carets;     // Carets positions (0 = before 0th characters); Sorted
-} arb_text_caret;
+// Selection range; anchor == head is a plain caret
+typedef struct arb_text_range {
+    size_t          anchor;     // Fixed end
+    size_t          head;       // Moving end, caret
+    int             goal_x;     // Sticky x for vertical moves, -1 if none
+} arb_text_range;
+
+// Text selection, drawn over cached text - changing it never invalidates text layout
+typedef struct arb_text_selection {
+    const arb_text_range*   ranges;         // Sorted, non-overlapping
+    size_t                  count;          // Ranges count
+    size_t                  offset;         // Ranges position of text[0]; For texts split into segments
+    const arb_box_data*     highlight;      // Selected text box; Null-able
+    const arb_box_data*     caret;          // Caret box; Null-able
+    int                     caret_width;    // Caret pixel width
+} arb_text_selection;
+
 typedef struct arb_text_data {
-    const arb_text_caret*   carets; // Text carets; Null-able
-    const arb_text_style*   style;  // Text style; Must not be NULL
-    const char*             text;   // Text pointer
+    const arb_text_selection* selection; // Selection; Null-able, only texts with selection can be queried
+    const arb_text_style*   style;      // Text style; Must not be NULL
+    const char*             text;       // Text pointer
+    size_t                  peek;       // Max bytes read from text (stops earlier at '\0'); 0 = unlimited
 } arb_text_data;
+
+// Text queries for update functions
+// Text is identified by its selection pointer, as rendered last frame
+// Positions are in selection ranges space, coordinates in screen pixels
+
+// Caret position nearest to point
+size_t arb_text_hit(const arb_cache* cache, const arb_text_selection* selection, int x, int y);
+
+// Caret position `step` caret stops away from pos (0 - pos itself); Out caret rect, Null-able
+// Out height is 0 if text was not rendered last frame
+size_t arb_text_caret(const arb_cache* cache, const arb_text_selection* selection, size_t pos, int step, int* x, int* y, int* height);
 
 // ===========================
 // Layout Node Types
@@ -547,21 +640,50 @@ typedef struct arb_float_slider_data {
     const arb_node*                 child;              // Slider Child
 } arb_float_slider_data;
 
-// Instance this with arb_fixed_text_box_data for customizable, text box with fixed length limit
-// This scrollbox will attempt filling entire given space (flex = 1, max = inf)
-extern const arb_node arb_fixed_text_box_structure[];
-typedef struct arb_fixed_text_box_style {
-    const arb_text_style*           style;  // Text box style
-} arb_fixed_text_box_style;
-typedef struct arb_fixed_text_box_target {
-    uint32_t                        bytes;  // Text block bytes constrain
-    char*                           text;   // Text input target, displayed and edited. Must be 0-terminated at creation
-} arb_fixed_text_box_target;
-typedef struct arb_fixed_text_box_data {
-    const arb_fixed_text_box_style* style;  // Style pointer; Must not be NULL
-    const arb_fixed_text_box_target*target; // Textbox target
-    arb_invalidation_flag*          invalid;// Client consumable invalidation flag; Can be used to request text rebuild, eg. after style change
-} arb_fixed_text_box_data;
+// Text components
+// arb_text_type        - primitive, renders text and arb_text_selection; Base to build components on
+// arb_text_view        - static text, not selectable; Static memory
+// arb_text_editor      - one selection, linear edits; Static memory
+// Planned: advanced view/editor - object context instance (allocating), multiple selections, segmented text
+
+// Instance this with arb_text_view_data for static text
+// Text is laid out only when target text pointer or style pointer changes, or target invalid flag is set
+extern const arb_node arb_text_view_structure[];
+typedef struct arb_text_view_target {
+    const char*                 text;               // Displayed 0-terminated text
+    arb_invalidation_flag       invalid;            // Consumable; Set to arb_invalidation_flag_text after changing text in place
+} arb_text_view_target;
+typedef struct arb_text_view_data {
+    const arb_text_style*       style;              // Text style; Must not be NULL
+    arb_text_view_target*       target;             // Displayed target; Must not be NULL
+} arb_text_view_data;
+
+// Instance this with arb_text_editor_data for editable text, eg. file names
+// This editor will attempt filling entire given space (flex = 1, max = inf)
+// Mouse:    click, drag, shift+click extend, double click word, triple click line
+// Keys:     arrows (word mod: words, shortcut: line ends), home/end (shortcut: text ends), shift extends,
+//           backspace/delete (word mod: words, shortcut: to line end), enter/tab if multiline,
+//           shortcut + A/C/X/V, escape - drop selection
+// Undo:     every edit is pushed through arb_injection_undo_push, source = target; Undo/redo keys are handled by client
+extern const arb_node arb_text_editor_structure[];
+typedef struct arb_text_editor_style {
+    const arb_text_style*       text;               // Text style; Must not be NULL
+    const arb_box_data*         highlight;          // Selection box; Null-able
+    const arb_box_data*         caret;              // Caret box; Null-able
+    int                         caret_width;        // Caret width pixels
+    int                         multiline;          // If true enter/tab insert, up/down move lines
+} arb_text_editor_style;
+typedef struct arb_text_editor_target {
+    char*                       text;               // Edited 0-terminated text; If growable may start NULL
+    size_t                      capacity;           // Text allocation bytes, including terminator
+    int                         growable;           // If true text is malloc'ated and arbor reallocs it, else capacity is a limit
+    arb_text_range              selection;          // Selection; Kept by editor, placed by undo/redo, may be set by client
+    arb_invalidation_flag       invalid;            // Consumable; Set to arb_invalidation_flag_text after changing text in place
+} arb_text_editor_target;
+typedef struct arb_text_editor_data {
+    const arb_text_editor_style* style;             // Style pointer; Must not be NULL
+    arb_text_editor_target*     target;             // Edited target; Must not be NULL
+} arb_text_editor_data;
 
 // ===========================
 // Node Shortcuts
@@ -847,6 +969,8 @@ typedef struct text_cache_slot {
     int                     text_width;
     int                     text_height;
     void*                   allocation;
+    arb_text_stop*          stops;              // Heap, stable across hashmap grows; Only for selectable texts
+    size_t                  stops_count;
 } text_cache_slot;
 
 typedef struct storage_cache_slot {
@@ -855,6 +979,13 @@ typedef struct storage_cache_slot {
     uint64_t                bytes;
     void*                   allocation;
 } storage_cache_slot;
+
+typedef struct text_query {
+    const arb_text_selection*   selection;  // Identity
+    const arb_text_stop*        stops;      // Text cache owned, valid until next text pass
+    size_t                      stops_count;
+    float                       x, y;       // Text top-left, screen pixels
+} text_query;
 
 typedef struct input_box {
     node_stable_index       owner;
@@ -913,6 +1044,11 @@ struct arb_cache {
     size_t                  draw_requests_count;
     arb_draw_request*       draw_requests;
 
+    // Rendered selectable texts, for update pass queries
+    size_t                  text_queries_capacity;
+    size_t                  text_queries_count;
+    struct text_query*      text_queries;
+
     // Clipbox requests dynamic array
     size_t                  clipbox_requests_capacity;
     size_t                  clipbox_requests_count;
@@ -967,6 +1103,7 @@ void arb_free_cache(arb_cache* cache) {
     free(cache->clipbox_requests);
     free(cache->draw_requests);
     free(cache->input_boxes);
+    free(cache->text_queries);
     flatten_tree_cache_free(cache);
     free(cache->arena);
     free(cache);
@@ -1078,8 +1215,10 @@ DEFINE_HASHMAP_FUNCS(cache, cache_slot, cache_slots, cache_capacity, cache_fill)
 
 // Text cache slots hashmaps
 static int text_free_request_cache_push(arb_cache*, arb_text_free_request);
-#define HASHMAP_SLOT_DESTRUCTOR(slot_ptr) \
-    { text_free_request_cache_push(cache, (arb_text_free_request){.text_pointer = slot_ptr->allocation}); } // Request client to free allocation
+#define HASHMAP_SLOT_DESTRUCTOR(slot_ptr) { /* Request client to free allocation, free own stops */                     \
+    if (slot_ptr->allocation) text_free_request_cache_push(cache, (arb_text_free_request){.text_pointer = slot_ptr->allocation}); \
+    free(slot_ptr->stops); slot_ptr->stops = NULL; slot_ptr->stops_count = 0;                                     \
+}
 
 DEFINE_HASHMAP_FUNCS(text_cache, text_cache_slot, text_cache_slots, text_cache_capacity, text_cache_fill);
 #undef HASHMAP_SLOT_DESTRUCTOR
@@ -1129,6 +1268,10 @@ DEFINE_DYNAMIC_ARRAY_FUNCS(
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     input_box, input_box, input_boxes, input_boxes_capacity, input_boxes_count
+);
+
+DEFINE_DYNAMIC_ARRAY_FUNCS(
+    text_query, text_query, text_queries, text_queries_capacity, text_queries_count
 );
 
 static inline void free_cached_text_alloc_requests(arb_cache* cache) {
@@ -1308,14 +1451,26 @@ static void create_text_request(arb_cache* cache, text_cache_slot* slot, const a
 
     arb_text_alloc_request alloc_req = {0};
     alloc_req.text_pointer_out = &slot->allocation;
-    
+
+    // Peek limit; Stops at terminator
+    size_t length;
+    if (tdata->peek) { const char* end = memchr(tdata->text, 0, tdata->peek); length = end ? (size_t)(end - tdata->text) : tdata->peek; }
+    else length = strlen(tdata->text);
+
+    // Caret stops only for selectable texts - static long texts pay nothing
+    int selectable = tdata->selection != NULL;
+    free(slot->stops); slot->stops = NULL; slot->stops_count = 0;
+
     arb_injection_text_layout(
-        tdata, 0, &alloc_req.glyphs_count, &alloc_req.glyphs, &slot->text_width, &slot->text_height
+        tdata, length, 0, &alloc_req.glyphs_count, &alloc_req.glyphs, &slot->text_width, &slot->text_height,
+        selectable ? &slot->stops_count : NULL, selectable ? &slot->stops : NULL
     );
+    if (!slot->stops) slot->stops_count = 0;
 
     if (alloc_req.glyphs_count && alloc_req.glyphs) {
         if (text_alloc_request_cache_push(cache, alloc_req) != -1) return;
         free(alloc_req.glyphs);
+        slot->allocation = NULL; // Old handle was queued for free, do not draw it
     }
     else {
         slot->text_width = 0; slot->text_height = 0;
@@ -1340,6 +1495,7 @@ static void update_pass(
     arb_node_update_func_arguments args = {
         .resolution_x   = cache->resolution_x,
         .resolution_y   = cache->resolution_y,
+        .cache          = cache,
         .mutable        = &changable_state,
         .original       = &input_state,
         .previous       = &cache->previous_frame_input_state,
@@ -1375,8 +1531,10 @@ static void update_pass(
         if (i == 0) break; // break loop at last element
     }
 
-    // Current state in now previous input state
+    // Current state in now previous input state; Events are frame-only, do not keep dangling pointer
     cache->previous_frame_input_state = input_state;
+    cache->previous_frame_input_state.typewriter.events       = NULL;
+    cache->previous_frame_input_state.typewriter.events_count = 0;
 }
 
 // ===========================
@@ -1600,6 +1758,100 @@ typedef struct render_frame {
 } render_frame;
 DEFINE_ARENA_FUNCS(render_frame, render_frame)
 
+// Index of last stop with byte <= pos; Prefers later of duplicated (soft wrap) boundary
+static size_t stop_find(const arb_text_stop* s, size_t n, size_t pos) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (s[mid].byte <= pos) lo = mid + 1; else hi = mid; }
+    return lo ? lo - 1 : 0;
+}
+
+// Byte of stop nearest to point, on line containing y (clamped to first/last line)
+static size_t stop_hit(const arb_text_stop* s, size_t n, int x, int y) {
+    if (!n) return 0;
+    size_t line = 0, best = 0; int best_d = -1;
+    for (size_t i = 1; i < n; i++) if (s[i].y != s[i - 1].y) { if (s[i].y <= y) line = i; else break; }
+    for (size_t i = line; i < n && s[i].y == s[line].y; i++) {
+        int d = s[i].x > x ? s[i].x - x : x - s[i].x;
+        if (best_d < 0 || d < best_d) { best_d = d; best = i; }
+    }
+    return s[best].byte;
+}
+
+static const text_query* find_text_query(const arb_cache* cache, const arb_text_selection* sel) {
+    for (size_t i = 0; sel && i < cache->text_queries_count; i++) {
+        if (cache->text_queries[i].selection == sel && cache->text_queries[i].stops_count) return &cache->text_queries[i];
+    }
+    return NULL;
+}
+
+size_t arb_text_hit(const arb_cache* cache, const arb_text_selection* sel, int x, int y) {
+    const text_query* q = find_text_query(cache, sel);
+    if (!q) return sel ? sel->offset : 0;
+    return sel->offset + stop_hit(q->stops, q->stops_count, x - (int)(q->x + 0.5f), y - (int)(q->y + 0.5f));
+}
+
+size_t arb_text_caret(const arb_cache* cache, const arb_text_selection* sel, size_t pos, int step, int* x, int* y, int* height) {
+    const text_query* q = find_text_query(cache, sel);
+    if (x)      *x      = 0;
+    if (y)      *y      = 0;
+    if (height) *height = 0;
+    if (!q) return pos;
+
+    const arb_text_stop* s = q->stops; size_t n = q->stops_count;
+    size_t i = stop_find(s, n, pos > sel->offset ? pos - sel->offset : 0), cur = s[i].byte;
+    for (; step > 0; step--) { while (i + 1 < n && s[i].byte <= cur) i++; if (s[i].byte <= cur) break; cur = s[i].byte; }
+    for (; step < 0; step++) { while (i > 0 && s[i].byte >= cur) i--; if (s[i].byte >= cur) break; cur = s[i].byte; }
+
+    if (x)      *x      = (int)(q->x + 0.5f) + s[i].x;
+    if (y)      *y      = (int)(q->y + 0.5f) + s[i].y;
+    if (height) *height = s[i].height;
+    return sel->offset + s[i].byte;
+}
+
+// Pushes box of text-local pixels rect, origin is text top-left in screen pixels
+static void push_text_rect(arb_cache* cache, arb_draw_request d, float ox, float oy, int x0, int y0, int x1, int y1) {
+    float rx = (float)cache->resolution_x, ry = (float)cache->resolution_y;
+    d.transform = (arb_mat3x2){{
+        {(x1 - x0) / rx, 0}, {0, (y1 - y0) / ry},
+        {2.0f * (ox + (x0 + x1) * 0.5f) / rx - 1.0f, 1.0f - 2.0f * (oy + (y0 + y1) * 0.5f) / ry}
+    }};
+    draw_request_cache_push(cache, d);
+}
+
+// Pushes selection highlight (carets == 0) or carets (carets == 1) of text
+static void push_text_selection(
+    arb_cache* cache, arb_draw_request d, const arb_text_selection* sel, const arb_text_stop* s, size_t n, float ox, float oy, int carets
+) {
+    const arb_box_data* style = carets ? sel->caret : sel->highlight;
+    if (!style || !s || !n) return;
+
+    d.is_box_not_text = 1;
+    d.box.data        = *style;
+    size_t lo = sel->offset, hi = lo + s[n - 1].byte;
+    for (size_t r = 0; r < sel->count; r++) {
+        size_t a = sel->ranges[r].anchor, h = sel->ranges[r].head;
+        if (carets) {
+            if (h < lo || h > hi) continue;
+            const arb_text_stop* c = &s[stop_find(s, n, h - lo)];
+            push_text_rect(cache, d, ox, oy, c->x, c->y, c->x + sel->caret_width, c->y + c->height);
+            continue;
+        }
+
+        size_t b = a < h ? a : h, e = a < h ? h : a;
+        if (b == e || e < lo || b > hi) continue;
+        b = b > lo ? b - lo : 0; e = (e < hi ? e : hi) - lo;
+
+        // One rect per visual line; Stub marks selected line break
+        for (size_t i = stop_find(s, n, b); i < n && s[i].byte <= e;) {
+            size_t j = i; while (j + 1 < n && s[j + 1].y == s[i].y && s[j + 1].byte <= e) j++;
+            int x0 = s[i].x, x1 = s[j].x;
+            if (j + 1 < n && s[j + 1].y != s[i].y && e > s[j].byte) x1 += s[j].height / 3;
+            if (x1 > x0) push_text_rect(cache, d, ox, oy, x0, s[i].y, x1, s[i].y + s[i].height);
+            i = j + 1;
+        }
+    }
+}
+
 static void render_pass(arb_cache* cache, float delta_time) {
     *render_frame_arena_push(cache, 1) = (render_frame){
         .end            = cache->flatten_tree_count ? 1 : 0,
@@ -1664,14 +1916,33 @@ static void render_pass(arb_cache* cache, float delta_time) {
         }
         // Request text draw
         else if (node->type == &arb_text_type && data && ((const arb_text_data*)data)->style) {
-            const arb_text_style* style = ((const arb_text_data*)data)->style;
+            const arb_text_data*      tdata = data;
+            const arb_text_style*     style = tdata->style;
+            text_cache_slot*          text  = text_cache_hashmap_get(cache, slot->key);
+            const arb_text_selection* sel   = tdata->selection;
+            arb_draw_request          base  = draw;
+
+            // Text top-left = transform(-1, 1) in screen pixels
+            const arb_mat3x2* t = &c.transform;
+            float ox = (1.0f + (-t->m[0][0] + t->m[1][0] + t->m[2][0])) * 0.5f * cache->resolution_x;
+            float oy = (1.0f - (-t->m[0][1] + t->m[1][1] + t->m[2][1])) * 0.5f * cache->resolution_y;
+
+            // Remember text for next update pass queries, draw highlight below text
+            if (sel) {
+                text_query_cache_push(cache, (text_query){sel, text->stops, text->stops_count, ox, oy});
+                push_text_selection(cache, base, sel, text->stops, text->stops_count, ox, oy, 0);
+            }
+
             draw.is_box_not_text = 0;
-            draw.text.pointer    = &text_cache_hashmap_get(cache, slot->key)->allocation;
+            draw.text.pointer    = &text->allocation;
             draw.text.size       = style->size;
             draw.text.font       = style->font;
             draw.text.tint       = style->tint;
             draw.text.shader     = style->shader;
             draw_request_cache_push(cache, draw);
+
+            // Carets over text
+            if (sel) push_text_selection(cache, base, sel, text->stops, text->stops_count, ox, oy, 1);
         }
 
         // Yield input boxes
@@ -1781,6 +2052,7 @@ arb_status arb_cache_update(
     cache->draw_requests_count          = 0;
     cache->clipbox_requests_count       = 0;
     cache->input_boxes_count            = 0;
+    cache->text_queries_count           = 0;   // Update pass done with them; Text pass may free stops
 
     // Generate flat traversal order
     flatten_pass(cache, root, forced);
@@ -1867,6 +2139,7 @@ arb_status arb_cache_free_all_text(
     // Free all cached texts by using impossible value
     unsigned char frame_index = cache->frame_index;
     cache->text_free_requests_count = 0;
+    cache->text_queries_count = 0;  // Stops are freed
     cache->frame_index = LAST_FRAME_USED_IMPOSIBLE;
     text_cache_hashmap_garbage_collect(cache);
     cache->frame_index = frame_index;
@@ -2976,113 +3249,407 @@ const arb_node arb_float_slider_structure[] = {
 };
 
 // ===========================
-// Fixed Text Box
+// Text View
 
-typedef struct fixed_text_box_storage {
-    int                     focused;
-    size_t                  cursor_pos;
-    arb_text_caret          caret_data;
+typedef struct text_view_storage {
     arb_text_data           text_data;
     arb_invalidation_data   invalidation;
-    arb_invalidation_flag   consumable_flag;
-} fixed_text_box_storage;
+} text_view_storage;
 
-const arb_invalidation_flag fixed_text_box_invalidation_always_flag = arb_invalidation_flag_width_measure;
+static void text_view_update(const arb_node_update_func_arguments* args) {
+    const arb_text_view_data* dat = args->node_data;
+    text_view_storage*        st  = args->storage_data;
+    if (!dat || !dat->target || !st) return;
 
-static void fixed_text_box_input_func(const arb_node_update_func_arguments* args) {
-    const arb_fixed_text_box_data*   dat = args->node_data;
-    const arb_fixed_text_box_style*  stl = dat->style;
-    const arb_fixed_text_box_target* tar = dat->target;
-    fixed_text_box_storage*          str = args->storage_data;
-
-    arb_cursor_state crr = args->mutable->cursor;
-    arb_cursor_state prv = args->previous->cursor;
-
-    // Configure read pointers
-    if (str->invalidation.flag_consumable_ptr != &str->consumable_flag) {
-        str->consumable_flag = arb_invalidation_flag_text;
-    }
-    str->text_data.style   = stl->style;
-    str->text_data.text    = tar->text;
-    str->text_data.carets  = &str->caret_data;
-    str->caret_data.count  = 0;
-    str->caret_data.carets = &str->cursor_pos;
-    str->invalidation.flag_consumable_ptr = &str->consumable_flag;
-    str->invalidation.flag_always_ptr = &fixed_text_box_invalidation_always_flag;
-
-    // OR-other invalidation flags
-    if (dat->invalid) {
-        *str->invalidation.flag_consumable_ptr |= *dat->invalid;
-        *dat->invalid = arb_invalidation_flag_none;
-    }
-
-    // Detect mouse click to focus
-    if (crr.left_down && !prv.left_down) {
-        str->focused = args->hovered;
-    }
-    str->caret_data.count = str->focused ? 1 : 0;
-    if (!str->focused) return;
-
-    // Ensure cursor_pos stays within valid string bounds
-    size_t text_len = strlen(tar->text);
-    if (str->cursor_pos > text_len) {
-        str->cursor_pos = text_len;
-    }
-    
-    // Make changes in text
-    char* input = (char*)args->mutable->typewriter.utf8_input;
-    if (!input || !*input || tar->bytes == 0) return;
-    str->consumable_flag = arb_invalidation_flag_text;  // Invalidate text on input
-    while (*input) {
-        if (*input == '\b') {
-            if (str->cursor_pos > 0) {
-                size_t prev_pos = str->cursor_pos;
-                do {
-                    str->cursor_pos--;
-                } while (str->cursor_pos > 0 && ((unsigned char)tar->text[str->cursor_pos] & 0xC0) == 0x80);
-
-                size_t deleted_bytes = prev_pos - str->cursor_pos;
-                size_t tail_len = text_len - prev_pos;
-                
-                memmove(tar->text + str->cursor_pos, tar->text + prev_pos, tail_len + 1);
-                text_len -= deleted_bytes;
-            }
-            input++;
-            continue;
-        }
-
-        // Standard text insertion at cursor_pos
-        const char* temp_ptr = input;
-        decode_utf8(&temp_ptr); // Advance pointer over current UTF-8 sequence
-        size_t char_bytes = (size_t)(temp_ptr - input);
-
-        size_t available = tar->bytes - text_len - 1;
-        if (char_bytes <= available) {
-            size_t tail_len = text_len - str->cursor_pos;
-            
-            memmove(tar->text + str->cursor_pos + char_bytes, tar->text + str->cursor_pos, tail_len + 1);
-            memcpy(tar->text + str->cursor_pos, input, char_bytes);
-            
-            str->cursor_pos += char_bytes;
-            text_len += char_bytes;
-        }
-        input = (char*)temp_ptr;
-    }
-
-    args->mutable->typewriter.utf8_input = NULL;
+    arb_text_view_target* tar = dat->target;
+    if (st->text_data.text != tar->text || st->text_data.style != dat->style) tar->invalid |= arb_invalidation_flag_text;
+    st->text_data    = (arb_text_data){ .style = dat->style, .text = tar->text };
+    st->invalidation = (arb_invalidation_data){ .flag_consumable_ptr = &tar->invalid };
 }
 
-const arb_node arb_fixed_text_box_structure[] = {
-    // Push storage
-    ARB_NODE(arb_storage_type, arb_flag_none, sizeof(fixed_text_box_storage)),
-    // Invalidation
-    ARB_NODE(arb_invalidation_type, arb_flag_storaged_data, offsetof(fixed_text_box_storage, invalidation)),
-    // Focus button
-    ARB_NODE(arb_input_handle_type, arb_flag_none, fixed_text_box_input_func),
-    ARB_NODE(arb_input_call_type, arb_flag_ignore_max_width | arb_flag_ignore_max_height |  arb_flag_instanced_data, 0),
+// Childless - zero size box, so its update never blocks hover of nodes below
+static const arb_type text_view_sync_type = {
+    .update = text_view_update
+};
+
+static const arb_node text_view_sync[] = {
+    // Fills storage from instance
+    ARB_NODE(text_view_sync_type, arb_flag_instanced_data, 0),
+    ARB_LAST
+};
+
+static const arb_node text_view_text[] = {
+    // Gate - text is rebuilt only on target change
+    ARB_NODE(arb_invalidation_type, arb_flag_storaged_data, offsetof(text_view_storage, invalidation)),
+    ARB_NODE(arb_text_type, arb_flag_storaged_data, offsetof(text_view_storage, text_data)),
+    ARB_LAST
+};
+
+const arb_node arb_text_view_structure[] = {
+    ARB_NODE(arb_storage_type, arb_flag_none, sizeof(text_view_storage)),
+    ARB_NODE(arb_overlay_type, arb_flag_none, 0),
+    ARB_IDIR(text_view_sync),
+    ARB_IDIR(text_view_text),
+    ARB_LAST
+};
+
+// ===========================
+// Text Editor
+// One selection, linear buffer - edits are memmove
+
+typedef struct text_editor_storage {
+    int                     focused, dragging, clicks;
+    int                     last_edit, merging;         // Edit kind run, undo merge of current edit
+    float                   click_timer, blink_timer;
+    int                     click_x, click_y;
+    arb_text_editor_target* target;                     // Target of this update
+    arb_text_selection      selection;
+    arb_text_data           text_data;
+    arb_invalidation_data   invalidation;
+} text_editor_storage;
+
+enum { move_char, move_word, move_line_edge, move_vertical, move_doc };
+enum { edit_none, edit_type, edit_erase };
+
+static inline size_t range_min(arb_text_range r) { return r.anchor < r.head ? r.anchor : r.head; }
+static inline size_t range_max(arb_text_range r) { return r.anchor < r.head ? r.head : r.anchor; }
+
+// 0 - space, 1 - word, 2 - punctuation; Non-ascii counts as word
+static int byte_class(unsigned char c) {
+    if (c <= ' ') return 0;
+    if (c >= 0x80 || c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) return 1;
+    return 2;
+}
+
+static size_t utf8_snap(const char* text, size_t len, size_t pos) {
+    if (pos > len) pos = len;
+    while (pos > 0 && pos < len && ((unsigned char)text[pos] & 0xC0) == 0x80) pos--;
+    return pos;
+}
+
+// Ensures room for need bytes (terminator included); Grows growable targets
+static int target_reserve(arb_text_editor_target* t, size_t need) {
+    if (need <= t->capacity) return 1;
+    if (!t->growable) return 0;
+    size_t cap = t->capacity > 16 ? t->capacity : 16;
+    while (cap < need) cap *= 2;
+    char* grown = realloc(t->text, cap);
+    if (!grown) return 0;
+    t->text = grown; t->capacity = cap;
+    return 1;
+}
+
+// Replaces [at, at + rm) with s[0, n); Room must be reserved
+static void target_replace(arb_text_editor_target* t, size_t* len, size_t at, size_t rm, const char* s, size_t n) {
+    memmove(t->text + at + n, t->text + at + rm, *len - at - rm + 1);
+    memcpy(t->text + at, s, n);
+    *len = *len - rm + n;
+    t->invalid |= arb_invalidation_flag_text;
+}
+
+// Undo payload of a text edit, followed by removed bytes, then inserted bytes
+typedef struct text_undo_op {
+    arb_text_editor_target* target;
+    size_t                  at, removed, inserted;
+} text_undo_op;
+
+// Undo: inserted bytes back to removed; Redo: removed to inserted; Skipped if text no longer matches
+static void text_undo_apply(size_t bytes, const void* data, char undo) {
+    text_undo_op op;
+    if (bytes < sizeof op) return;
+    memcpy(&op, data, sizeof op);
+    if (bytes != sizeof op + op.removed + op.inserted) return;
+    const char* removed  = (const char*)data + sizeof op;
+    const char* inserted = removed + op.removed;
+    arb_text_editor_target* t = op.target;
+    if (!t || !t->text) return;
+
+    const char* now  = undo ? inserted    : removed;
+    const char* then = undo ? removed     : inserted;
+    size_t      now_n  = undo ? op.inserted : op.removed;
+    size_t      then_n = undo ? op.removed  : op.inserted;
+
+    size_t len = strlen(t->text);
+    if (op.at + now_n > len || memcmp(t->text + op.at, now, now_n)) return;    // Text diverged
+    if (!target_reserve(t, len - now_n + then_n + 1)) return;                  // No room, keep text intact
+    target_replace(t, &len, op.at, now_n, then, then_n);
+    t->selection = (arb_text_range){undo ? op.at : op.at + then_n, op.at + then_n, -1};
+}
+
+static void text_undo_push(const text_editor_storage* st, arb_text_editor_target* t, size_t at, const char* rm, size_t rm_n, const char* ins, size_t ins_n) {
+    size_t bytes = sizeof(text_undo_op) + rm_n + ins_n;
+    char*  data  = malloc(bytes);
+    if (!data) return;
+    text_undo_op op = {t, at, rm_n, ins_n};
+    memcpy(data, &op, sizeof op);
+    memcpy(data + sizeof op, rm, rm_n);
+    memcpy(data + sizeof op + rm_n, ins, ins_n);
+    arb_injection_undo_push(text_undo_apply, data, bytes, t, st->merging);
+    free(data);
+}
+
+// Replaces [at, at + rm) with s[0, n), pushing undo; Returns inserted bytes, truncated at utf8 boundary if buffer can not hold it
+static size_t editor_replace(text_editor_storage* st, arb_text_editor_target* t, size_t* len, size_t at, size_t rm, const char* s, size_t n) {
+    size_t kept = *len - rm;
+    if (!target_reserve(t, kept + n + 1)) {
+        n = t->capacity > kept + 1 ? t->capacity - kept - 1 : 0;
+        while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    }
+    if (!rm && !n) return 0;
+
+    text_undo_push(st, t, at, t->text + at, rm, s, n);
+    target_replace(t, len, at, rm, s, n);
+    return n;
+}
+
+// Replaces selection with s, caret after it
+static void editor_insert(text_editor_storage* st, arb_text_editor_target* t, size_t* len, const char* s, size_t n) {
+    size_t b = range_min(t->selection), e = range_max(t->selection);
+    size_t done = editor_replace(st, t, len, b, e - b, s, n);
+    t->selection = (arb_text_range){b + done, b + done, -1};
+}
+
+// Edits of same kind in a row (typing, erasing) merge into one undo step
+static void editor_begin_edit(text_editor_storage* st, int kind) {
+    st->merging   = kind != edit_none && kind == st->last_edit;
+    st->last_edit = kind;
+}
+
+// Moves position; Uses laid caret stops (graphemes, visual lines) when layout is current, bytes otherwise
+static size_t editor_move(const arb_cache* cache, const text_editor_storage* st, const char* text, size_t len, size_t pos, int motion, int dir, int* goal_x) {
+    const arb_text_selection* sel = &st->selection;
+    int x, y, h; size_t p;
+    arb_text_caret(cache, sel, pos, 0, &x, &y, &h);
+    if (st->target->invalid & invalidation_flag_bit_text) h = 0;  // Text changed since last layout - stops are stale, use bytes
+    switch (motion) {
+    case move_char:
+        p = h ? arb_text_caret(cache, sel, pos, dir, NULL, NULL, NULL) : pos;
+        if (dir > 0 ? p > pos : p < pos) { pos = p; break; }
+        if (dir > 0)      { if (pos < len) do pos++; while (pos < len && ((unsigned char)text[pos] & 0xC0) == 0x80); }
+        else if (pos > 0) { do pos--; while (pos > 0 && ((unsigned char)text[pos] & 0xC0) == 0x80); }
+        break;
+    case move_word:
+        if (dir > 0) {
+            while (pos < len && !byte_class(text[pos])) pos++;
+            int c = pos < len ? byte_class(text[pos]) : 0;
+            while (pos < len && byte_class(text[pos]) == c) pos++;
+        } else {
+            while (pos > 0 && !byte_class(text[pos - 1])) pos--;
+            int c = pos ? byte_class(text[pos - 1]) : 0;
+            while (pos > 0 && byte_class(text[pos - 1]) == c) pos--;
+        }
+        break;
+    case move_line_edge:
+        if (h)            pos = arb_text_hit(cache, sel, dir > 0 ? ARB_INF_LENGTH : -ARB_INF_LENGTH, y);
+        else if (dir > 0) while (pos < len && text[pos] != '\n') pos++;
+        else              while (pos > 0 && text[pos - 1] != '\n') pos--;
+        break;
+    case move_vertical:
+        if (!h) { pos = dir > 0 ? len : 0; break; }
+        if (*goal_x < 0) *goal_x = x > 0 ? x : 0;
+        p = arb_text_hit(cache, sel, *goal_x, dir < 0 ? y - 1 : y + h);
+        int py; arb_text_caret(cache, sel, p, 0, NULL, &py, NULL);
+        pos = py == y ? (dir < 0 ? 0 : len) : p;   // No line further - go to text end
+        break;
+    case move_doc:
+        pos = dir > 0 ? len : 0;
+        break;
+    }
+    return utf8_snap(text, len, pos);
+}
+
+// Moves caret; Without extend, horizontal char move collapses selection to its side
+static void editor_motion(const arb_cache* cache, text_editor_storage* st, const char* text, size_t len, int motion, int dir, int extend) {
+    arb_text_range* r = &st->target->selection;
+    size_t pos = !extend && motion == move_char && r->anchor != r->head
+        ? (dir < 0 ? range_min(*r) : range_max(*r))
+        : editor_move(cache, st, text, len, r->head, motion, dir, &r->goal_x);
+    if (motion != move_vertical) r->goal_x = -1;
+    r->head = pos;
+    if (!extend) r->anchor = pos;
+    st->last_edit = edit_none;
+}
+
+// Erases selection, or by motion when there is none
+static void editor_erase(const arb_cache* cache, text_editor_storage* st, arb_text_editor_target* t, size_t* len, int motion, int dir) {
+    if (st->target->selection.anchor == st->target->selection.head) st->target->selection.head = editor_move(cache, st, t->text, *len, st->target->selection.head, motion, dir, &st->target->selection.goal_x);
+    editor_begin_edit(st, edit_erase);
+    editor_insert(st, t, len, "", 0);
+}
+
+// Drops control characters; Pasted '\n' '\t' are kept if multiline, else turned to spaces
+static char* editor_filter(const char* s, size_t n, int multiline, int typed, size_t* out_n) {
+    size_t w = 0;
+    char* out = malloc(n + 1);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n' || c == '\t') { if (!typed) out[w++] = multiline ? (char)c : ' '; }
+        else if (c >= 0x20 && c != 0x7F) out[w++] = (char)c;
+    }
+    *out_n = w;
+    return out;
+}
+
+static void editor_copy(const text_editor_storage* st, const char* text) {
+    size_t b = range_min(st->target->selection), e = range_max(st->target->selection);
+    if (b != e) arb_injection_clipboard_set(ARB_CLIPBOARD_TEXT, text + b, e - b, 0);
+}
+
+static void editor_paste(text_editor_storage* st, arb_text_editor_target* t, size_t* len, int multiline) {
+    size_t      clip_n = 0;
+    const char* clip   = arb_injection_clipboard_get(ARB_CLIPBOARD_TEXT, &clip_n);
+    size_t n; char* f = clip ? editor_filter(clip, clip_n, multiline, 0, &n) : NULL;
+    if (!f) return;
+    editor_begin_edit(st, edit_none);
+    editor_insert(st, t, len, f, n);
+    free(f);
+}
+
+static void editor_type(text_editor_storage* st, arb_text_editor_target* t, size_t* len, const char* text) {
+    size_t n; char* f = editor_filter(text, strlen(text), 0, 1, &n);
+    if (f && n) {
+        if (f[0] == ' ') st->last_edit = edit_none; // Words are undone one by one
+        editor_begin_edit(st, edit_type);
+        editor_insert(st, t, len, f, n);
+    }
+    free(f);
+}
+
+static void editor_mouse(text_editor_storage* st, const arb_node_update_func_arguments* args, const arb_text_editor_style* stl, const char* text, size_t len) {
+    arb_cursor_state crr = args->mutable->cursor, org = args->original->cursor, prv = args->previous->cursor;
+    int pressed = crr.left_down && !prv.left_down && args->hovered;
+    int dragged = !pressed && st->dragging && org.left_down;
+    if (!org.left_down) st->dragging = 0;
+    if (!pressed && !dragged) return;
+
+    args->mutable->cursor.left_down = 0;
+    st->blink_timer = 0;
+    st->last_edit   = edit_none;
+
+    size_t hit = utf8_snap(text, len, arb_text_hit(args->cache, &st->selection, crr.position_x, crr.position_y));
+    if (dragged || (args->original->typewriter.mods & arb_key_mod_shift)) {
+        st->target->selection.head   = hit;
+        st->target->selection.goal_x = -1;
+        st->dragging     = 1;
+        return;
+    }
+
+    int dx = crr.position_x - st->click_x, dy = crr.position_y - st->click_y;
+    st->clicks      = st->clicks && st->click_timer < 0.4f && dx * dx + dy * dy < 16 ? st->clicks + 1 : 1;
+    st->click_timer = 0;
+    st->click_x     = crr.position_x;
+    st->click_y     = crr.position_y;
+
+    size_t a = hit, b = hit;
+    if (st->clicks == 2) {          // Word
+        size_t p = hit < len || !hit ? hit : hit - 1;
+        int    c = p < len ? byte_class(text[p]) : 0;
+        a = b = p;
+        while (a > 0   && text[a - 1] != '\n' && byte_class(text[a - 1]) == c) a--;
+        while (b < len && text[b]     != '\n' && byte_class(text[b])     == c) b++;
+    }
+    else if (st->clicks >= 3) {     // Line, or everything if single line
+        if (stl->multiline) {
+            while (a > 0 && text[a - 1] != '\n') a--;
+            while (b < len && text[b] != '\n') b++;
+            if (b < len) b++;
+        }
+        else { a = 0; b = len; }
+    }
+    st->target->selection    = (arb_text_range){a, b, -1};
+    st->dragging = st->clicks == 1;
+}
+
+static void editor_keys(text_editor_storage* st, const arb_node_update_func_arguments* args, const arb_text_editor_style* stl, arb_text_editor_target* tar, size_t* len) {
+    const arb_typewriter_state* kb = &args->mutable->typewriter;
+    for (size_t i = 0; i < kb->events_count; i++) {
+        const arb_key_event* e = &kb->events[i];
+        int extend = (e->mods & arb_key_mod_shift) != 0, cmd = (e->mods & arb_key_mod_shortcut) != 0;
+        int step   = e->mods & arb_key_mod_word ? move_word : cmd ? move_line_edge : move_char;
+        int vert   = !stl->multiline || cmd ? move_doc : move_vertical;
+        st->blink_timer = 0;
+
+        if (!e->key) { if (e->text) editor_type(st, tar, len, e->text); continue; }
+
+        if (cmd) switch (e->key) {
+            case 'A': st->target->selection = (arb_text_range){0, *len, -1}; st->last_edit = edit_none; continue;
+            case 'C': editor_copy(st, tar->text); continue;
+            case 'X': editor_copy(st, tar->text); editor_begin_edit(st, edit_none); editor_insert(st, tar, len, "", 0); continue;
+            case 'V': editor_paste(st, tar, len, stl->multiline); continue;
+        }
+
+        switch (e->key) {
+            case arb_key_left:      editor_motion(args->cache, st, tar->text, *len, step, -1, extend); break;
+            case arb_key_right:     editor_motion(args->cache, st, tar->text, *len, step, +1, extend); break;
+            case arb_key_up:        editor_motion(args->cache, st, tar->text, *len, vert, -1, extend); break;
+            case arb_key_down:      editor_motion(args->cache, st, tar->text, *len, vert, +1, extend); break;
+            case arb_key_home:      editor_motion(args->cache, st, tar->text, *len, cmd ? move_doc : move_line_edge, -1, extend); break;
+            case arb_key_end:       editor_motion(args->cache, st, tar->text, *len, cmd ? move_doc : move_line_edge, +1, extend); break;
+            case arb_key_backspace: editor_erase(args->cache, st, tar, len, step, -1); break;
+            case arb_key_delete:    editor_erase(args->cache, st, tar, len, step, +1); break;
+            case arb_key_enter:     if (stl->multiline) { editor_begin_edit(st, edit_none); editor_insert(st, tar, len, "\n", 1); } break;
+            case arb_key_tab:       if (stl->multiline) { editor_begin_edit(st, edit_type); editor_insert(st, tar, len, "\t", 1); } break;
+            case arb_key_escape:    st->target->selection.anchor = st->target->selection.head; break;
+        }
+    }
+    args->mutable->typewriter.events_count = 0; // Focused editor consumes keyboard
+}
+
+static void text_editor_update(const arb_node_update_func_arguments* args) {
+    const arb_text_editor_data*  dat = args->node_data;
+    text_editor_storage*         st  = args->storage_data;
+    if (!dat || !dat->target || !dat->style || !st) return;
+
+    const arb_text_editor_style* stl = dat->style;
+    arb_text_editor_target*      tar = dat->target;
+    if (!tar->text && tar->growable && (tar->text = calloc(1, 16))) tar->capacity = 16;
+    st->target = tar;
+
+    // Focus on fresh press reaching this editor, lose it on any other press
+    arb_cursor_state crr = args->mutable->cursor, org = args->original->cursor, prv = args->previous->cursor;
+    if (org.left_down && !prv.left_down) st->focused = crr.left_down && args->hovered;
+    if (!st->focused) st->last_edit = edit_none;   // Typing after refocus starts a new undo step
+
+    if (st->focused && tar->text) {
+        size_t len = strlen(tar->text);
+        st->target->selection.anchor = utf8_snap(tar->text, len, st->target->selection.anchor);
+        st->target->selection.head   = utf8_snap(tar->text, len, st->target->selection.head);
+        st->click_timer += args->delta_time;
+        st->blink_timer += args->delta_time; while (st->blink_timer >= 1.0f) st->blink_timer -= 1.0f;
+
+        editor_mouse(st, args, stl, tar->text, len);
+        editor_keys(st, args, stl, tar, &len);
+    }
+    else st->dragging = 0;
+
+    // Fill storage for children: selection, text, gate
+    if (st->text_data.text != tar->text || st->text_data.style != stl->text) tar->invalid |= arb_invalidation_flag_text;
+    st->selection = (arb_text_selection){
+        .ranges      = &tar->selection,
+        .count       = 1,
+        .highlight   = st->focused ? stl->highlight : NULL,
+        .caret       = st->focused && st->blink_timer < 0.5f ? stl->caret : NULL,
+        .caret_width = stl->caret_width,
+    };
+    st->text_data    = (arb_text_data){ .selection = &st->selection, .style = stl->text, .text = tar->text };
+    st->invalidation = (arb_invalidation_data){ .flag_consumable_ptr = &tar->invalid };
+}
+
+static const arb_type text_editor_type = {
+    ARB_TYPE_OVERLAY_INIT,
+    .position = arb_overlay_position_func,
+    .update   = text_editor_update
+};
+
+const arb_node arb_text_editor_structure[] = {
+    ARB_NODE(arb_storage_type, arb_flag_none, sizeof(text_editor_storage)),
+    // Input taking entire given space, fills storage from instance
+    ARB_NODE(text_editor_type, arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_instanced_data, 0),
+    // Gate - only edits rebuild text, selection is drawn over cache
+    ARB_NODE(arb_invalidation_type, arb_flag_storaged_data, offsetof(text_editor_storage, invalidation)),
     ARB_NODE(arb_align_type, arb_flag_ignore_max_width | arb_flag_ignore_max_height, &(arb_align_data){ .horizontal_align = 0, .vertical_align = 0 }),
-    // Text input
-    ARB_NODE(arb_text_type, arb_flag_storaged_data, offsetof(fixed_text_box_storage, text_data)),
+    ARB_NODE(arb_text_type, arb_flag_storaged_data, offsetof(text_editor_storage, text_data)),
     ARB_LAST
 };
 
