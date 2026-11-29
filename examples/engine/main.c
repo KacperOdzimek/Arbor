@@ -941,19 +941,23 @@ void arb_injection_text_layout(
     if (stops) { *out_stops = stops; *out_stops_count = stop_idx; }
 }
 
-// Clipboard through GLFW; Called by arbor only on copy/cut/paste
-void arb_injection_clipboard_set(const char* utf8, size_t length) {
-    char* copy = (char*)malloc(length + 1);   // GLFW wants a terminated string
+// Clipboard through GLFW - text only; Other MIME formats would need per-OS code (or SDL3, which is MIME based)
+void arb_injection_clipboard_set(const char* format, const void* data, size_t bytes, int append) {
+    if (strcmp(format, ARB_CLIPBOARD_TEXT)) { if (!append) glfwSetClipboardString(window, ""); return; }
+    char* copy = (char*)malloc(bytes + 1);    // GLFW wants a terminated string
     if (!copy) return;
-    memcpy(copy, utf8, length);
-    copy[length] = '\0';
+    memcpy(copy, data, bytes);
+    copy[bytes] = '\0';
     glfwSetClipboardString(window, copy);
     free(copy);
 }
 
-const char* arb_injection_clipboard_get(void) {
+const void* arb_injection_clipboard_get(const char* format, size_t* bytes) {
+    if (strcmp(format, ARB_CLIPBOARD_TEXT)) return NULL;
     const char* text = glfwGetClipboardString(window);
-    return text && text[0] ? text : NULL;
+    if (!text || !text[0]) return NULL;
+    *bytes = strlen(text);
+    return text;
 }
 
 // Undo stack - client side of arb_injection_undo_push

@@ -49,10 +49,17 @@ void arb_injection_text_layout(
     arb_text_stop**         out_stops           // Caret stops malloc'ated array, see arb_text_stop; NULL if not requested
 );
 
-// Clipboard, utf8 text
-// set - copies text; get - returns text valid until next arb_cache_update, NULL if empty
-void        arb_injection_clipboard_set(const char* utf8, size_t length);
-const char* arb_injection_clipboard_get(void);
+// Clipboard - any data, format is a MIME type: "text/plain;charset=utf-8", "image/png", "application/x-myapp-node", ...
+// Arbor itself uses ARB_CLIPBOARD_TEXT only
+#define ARB_CLIPBOARD_TEXT "text/plain;charset=utf-8"
+
+// Puts data on clipboard, data is copied and need not be terminated
+// append == 0 replaces clipboard content; append == 1 adds another format of the same content
+void        arb_injection_clipboard_set(const char* format, const void* data, size_t bytes, int append);
+
+// Clipboard content in MIME format, NULL if not available
+// Valid until next clipboard call or arb_cache_update; Text is not guaranteed to be terminated
+const void* arb_injection_clipboard_get(const char* format, size_t* bytes);
 
 // Undo - client owned stack; Arbor components push undoable operations, client calls them back
 // Step = op with merge == 0 followed by ops with merge == 1
@@ -3471,8 +3478,8 @@ static void editor_erase(const arb_cache* cache, text_editor_storage* st, arb_te
 }
 
 // Drops control characters; Pasted '\n' '\t' are kept if multiline, else turned to spaces
-static char* editor_filter(const char* s, int multiline, int typed, size_t* out_n) {
-    size_t n = strlen(s), w = 0;
+static char* editor_filter(const char* s, size_t n, int multiline, int typed, size_t* out_n) {
+    size_t w = 0;
     char* out = malloc(n + 1);
     if (!out) return NULL;
     for (size_t i = 0; i < n; i++) {
@@ -3486,12 +3493,13 @@ static char* editor_filter(const char* s, int multiline, int typed, size_t* out_
 
 static void editor_copy(const text_editor_storage* st, const char* text) {
     size_t b = range_min(st->target->selection), e = range_max(st->target->selection);
-    if (b != e) arb_injection_clipboard_set(text + b, e - b);
+    if (b != e) arb_injection_clipboard_set(ARB_CLIPBOARD_TEXT, text + b, e - b, 0);
 }
 
 static void editor_paste(text_editor_storage* st, arb_text_editor_target* t, size_t* len, int multiline) {
-    const char* clip = arb_injection_clipboard_get();
-    size_t n; char* f = clip ? editor_filter(clip, multiline, 0, &n) : NULL;
+    size_t      clip_n = 0;
+    const char* clip   = arb_injection_clipboard_get(ARB_CLIPBOARD_TEXT, &clip_n);
+    size_t n; char* f = clip ? editor_filter(clip, clip_n, multiline, 0, &n) : NULL;
     if (!f) return;
     editor_begin_edit(st, edit_none);
     editor_insert(st, t, len, f, n);
@@ -3499,7 +3507,7 @@ static void editor_paste(text_editor_storage* st, arb_text_editor_target* t, siz
 }
 
 static void editor_type(text_editor_storage* st, arb_text_editor_target* t, size_t* len, const char* text) {
-    size_t n; char* f = editor_filter(text, 0, 1, &n);
+    size_t n; char* f = editor_filter(text, strlen(text), 0, 1, &n);
     if (f && n) {
         if (f[0] == ' ') st->last_edit = edit_none; // Words are undone one by one
         editor_begin_edit(st, edit_type);
