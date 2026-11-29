@@ -38,7 +38,7 @@ void term();
 //   5. Forward Declarations
 //   6. Engine API
 //   7. Rendering Itself
-//   8. Text Generation
+//   8. Text Generation & Clipboard
 //   9. Texture Slots
 //  10. Font System
 //  11. Image System
@@ -219,9 +219,12 @@ static arb_cache*  ui_cache;
 static float       g_scroll_delta_x = 0.0f;
 static float       g_scroll_delta_y = 0.0f;
 
-// Typed input state buffers
-static char        g_typed_utf8[256] = {0};
-static size_t      g_typed_utf8_len = 0;
+// Keyboard events of current frame, in arrival order
+// Text events point into g_key_text, one 5-byte slot per event (utf8 codepoint + terminator)
+#define ENGINE_MAX_KEY_EVENTS 256
+static arb_key_event g_key_events[ENGINE_MAX_KEY_EVENTS];
+static char          g_key_text[ENGINE_MAX_KEY_EVENTS][5];
+static size_t        g_key_events_count = 0;
 
 // Last window size limits we pushed to GLFW (as reported by Arbor, in framebuffer pixels).
 // Used so we only call into GLFW when the UI's requirements actually change.
@@ -257,6 +260,9 @@ static void     create_window_load_opengl();
 static void     scroll_callback(GLFWwindow* w, double xoffset, double yoffset);
 static void     char_callback(GLFWwindow* w, unsigned int codepoint);
 static void     key_callback(GLFWwindow* w, int key, int scancode, int action, int mods);
+static void     push_key_event(uint32_t key, uint32_t mods, const char* text, size_t text_len);
+static uint32_t arb_mods_from_glfw(int glfw_mods);
+static uint32_t held_mods();
 static void     apply_window_size_limits(const arb_requests* access);
 
 // Rendering itself / API
@@ -300,10 +306,47 @@ static void scroll_callback(GLFWwindow* w, double xoffset, double yoffset) {
     g_scroll_delta_y += (float)yoffset;
 }
 
+static void push_key_event(uint32_t key, uint32_t mods, const char* text, size_t text_len) {
+    if (g_key_events_count >= ENGINE_MAX_KEY_EVENTS) return;
+    size_t i = g_key_events_count++;
+    g_key_events[i] = (arb_key_event){ .key = key, .mods = mods, .text = NULL };
+    if (text) {
+        memcpy(g_key_text[i], text, text_len);
+        g_key_text[i][text_len] = '\0';
+        g_key_events[i].text = g_key_text[i];
+    }
+}
+
+// Platform meaning of modifiers: shortcut - Ctrl/Cmd, word jumps - Ctrl/Alt
+static uint32_t arb_mods_from_glfw(int glfw_mods) {
+    uint32_t mods = 0;
+    if (glfw_mods & GLFW_MOD_SHIFT)   mods |= arb_key_mod_shift;
+#ifdef __APPLE__
+    if (glfw_mods & GLFW_MOD_SUPER)   mods |= arb_key_mod_shortcut;
+    if (glfw_mods & GLFW_MOD_ALT)     mods |= arb_key_mod_word;
+#else
+    // Windows reports AltGr as Ctrl+Alt - typing 'ą' must not act as Ctrl+A
+    if ((glfw_mods & GLFW_MOD_CONTROL) && !(glfw_mods & GLFW_MOD_ALT)) mods |= arb_key_mod_shortcut | arb_key_mod_word;
+#endif
+    return mods;
+}
+
+// Currently held modifiers, for shift+click
+static uint32_t held_mods() {
+    int glfw_mods = 0;
+    #define HELD(k) (glfwGetKey(window, k) == GLFW_PRESS)
+    if (HELD(GLFW_KEY_LEFT_SHIFT)   || HELD(GLFW_KEY_RIGHT_SHIFT))   glfw_mods |= GLFW_MOD_SHIFT;
+    if (HELD(GLFW_KEY_LEFT_CONTROL) || HELD(GLFW_KEY_RIGHT_CONTROL)) glfw_mods |= GLFW_MOD_CONTROL;
+    if (HELD(GLFW_KEY_LEFT_ALT)     || HELD(GLFW_KEY_RIGHT_ALT))     glfw_mods |= GLFW_MOD_ALT;
+    if (HELD(GLFW_KEY_LEFT_SUPER)   || HELD(GLFW_KEY_RIGHT_SUPER))   glfw_mods |= GLFW_MOD_SUPER;
+    #undef HELD
+    return arb_mods_from_glfw(glfw_mods);
+}
+
 static void char_callback(GLFWwindow* w, unsigned int codepoint) {
     (void)w;
-    char temp[5];
-    int len = 0;
+    char temp[4];
+    size_t len = 0;
     if (codepoint < 0x80) {
         temp[0] = (char)codepoint;
         len = 1;
@@ -323,30 +366,37 @@ static void char_callback(GLFWwindow* w, unsigned int codepoint) {
         temp[3] = (char)(0x80 | (codepoint & 0x3F));
         len = 4;
     }
-    temp[len] = '\0';
-
-    if (g_typed_utf8_len + len < sizeof(g_typed_utf8) - 1) {
-        memcpy(g_typed_utf8 + g_typed_utf8_len, temp, len);
-        g_typed_utf8_len += len;
-        g_typed_utf8[g_typed_utf8_len] = '\0';
-    }
+    push_key_event(0, 0, temp, len);
 }
 
 static void key_callback(GLFWwindow* w, int key, int scancode, int action, int mods) {
-    (void)w; (void)scancode; (void)mods;
-    if (action == GLFW_PRESS || action == GLFW_REPEAT) {
-        if (key == GLFW_KEY_BACKSPACE) {
-            if (g_typed_utf8_len + 1 < sizeof(g_typed_utf8) - 1) {
-                g_typed_utf8[g_typed_utf8_len++] = '\b';
-                g_typed_utf8[g_typed_utf8_len] = '\0';
+    (void)w;
+    if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
+
+    uint32_t k = 0;
+    switch (key) {
+        case GLFW_KEY_LEFT:      k = arb_key_left;      break;
+        case GLFW_KEY_RIGHT:     k = arb_key_right;     break;
+        case GLFW_KEY_UP:        k = arb_key_up;        break;
+        case GLFW_KEY_DOWN:      k = arb_key_down;      break;
+        case GLFW_KEY_HOME:      k = arb_key_home;      break;
+        case GLFW_KEY_END:       k = arb_key_end;       break;
+        case GLFW_KEY_BACKSPACE: k = arb_key_backspace; break;
+        case GLFW_KEY_DELETE:    k = arb_key_delete;    break;
+        case GLFW_KEY_ENTER:
+        case GLFW_KEY_KP_ENTER:  k = arb_key_enter;     break;
+        case GLFW_KEY_TAB:       k = arb_key_tab;       break;
+        case GLFW_KEY_ESCAPE:    k = arb_key_escape;    break;
+        default: {
+            // Printable keys by current keyboard layout (GLFW key codes are US positions), so Ctrl+Z works on AZERTY too
+            const char* name = glfwGetKeyName(key, scancode);
+            if (name && name[0] && !name[1] && (unsigned char)name[0] < 0x80) {
+                k = (uint32_t)(name[0] >= 'a' && name[0] <= 'z' ? name[0] - 'a' + 'A' : name[0]);
             }
-        } else if (key == GLFW_KEY_ENTER) {
-            if (g_typed_utf8_len + 1 < sizeof(g_typed_utf8) - 1) {
-                g_typed_utf8[g_typed_utf8_len++] = '\n';
-                g_typed_utf8[g_typed_utf8_len] = '\0';
-            }
+            else if (key >= GLFW_KEY_SPACE && key <= GLFW_KEY_GRAVE_ACCENT) k = (uint32_t)key;
         }
     }
+    if (k) push_key_event(k, arb_mods_from_glfw(mods), NULL, 0);
 }
 
 static void create_window_load_opengl() {
@@ -446,8 +496,11 @@ static void frame_main() {
     // Load current window resolution
     int width, height; glfwGetFramebufferSize(window, &width, &height);
 
-    // Load current cursor position
+    // Load current cursor position, scaled to framebuffer pixels (they differ on HiDPI)
     double cursor_x, cursor_y; glfwGetCursorPos(window, &cursor_x, &cursor_y);
+    int win_w, win_h; glfwGetWindowSize(window, &win_w, &win_h);
+    if (win_w > 0) cursor_x *= (double)width  / win_w;
+    if (win_h > 0) cursor_y *= (double)height / win_h;
 
     // Create cursor state, which will tell our arb cache about cursor actions
     // We are using scroll delta from GLFW scroll callback
@@ -462,7 +515,9 @@ static void frame_main() {
     arb_input_state input_state = {
         .cursor     = cursor_state,
         .typewriter = {
-            .utf8_input = g_typed_utf8
+            .mods         = held_mods(),
+            .events_count = g_key_events_count,
+            .events       = g_key_events
         }
     };
 
@@ -485,9 +540,8 @@ static void frame_main() {
     g_scroll_delta_x = 0.0f;
     g_scroll_delta_y = 0.0f;
 
-    // Reset typed input buffer for the next frame
-    g_typed_utf8[0] = '\0';
-    g_typed_utf8_len = 0;
+    // Reset keyboard events for the next frame
+    g_key_events_count = 0;
 }
 
 static void term_main() {
@@ -770,48 +824,39 @@ static void draw_frame(arb_requests access, int width, int height) {
 }
 
 // ===========================
-// 8. Text Generation
+// 8. Text Generation & Clipboard
 
 void arb_injection_text_layout(
     const arb_text_data*    text_data,
+    size_t                  length,
     int                     width_constrain,
     size_t*                 out_count,
     void**                  out_glyphs,
     int*                    out_width,
-    int*                    out_height
+    int*                    out_height,
+    size_t*                 out_stops_count,
+    arb_text_stop**         out_stops
 ) {
+    (void)width_constrain;
+    *out_count = 0; *out_glyphs = NULL;
+    *out_width = 0; *out_height = 0;
+    if (out_stops) { *out_stops = NULL; *out_stops_count = 0; }
+
     const char* text = (const char*)text_data->text;
-    size_t          caret_count = text_data->carets ? text_data->carets->count  : 0;
-    const size_t*   caret_array = text_data->carets ? text_data->carets->carets : NULL; 
-    if (!caret_array) caret_count = 0;
-    
-    if (!text) {
-        *out_count = 0; *out_glyphs = NULL;
-        *out_width = 0; *out_height = 0;
-        return;
+    dynamic_font_atlas* font = text ? get_or_load_font(text_data->style->font) : NULL;
+    if (!font) return;
+    const char* end = text + length;   // Peek limit, never lay out past it
+
+    // Count glyphs, lines and codepoints (one caret stop after each)
+    size_t glyph_count = 0, extra_lines_count = 0, codepoints = 0;
+    for (const char* ptr = text; ptr < end; codepoints++) {
+        if (decode_utf8(&ptr) == '\n') extra_lines_count++;
+        else glyph_count++;
     }
 
-    dynamic_font_atlas* font = get_or_load_font(text_data->style->font);
-    if (!font) {
-        *out_count = 0; *out_glyphs = NULL;
-        *out_width = 0; *out_height = 0;
-        return;
-    }
-
-    size_t glyph_count = 0;
-    size_t extra_lines_count = 0;
-    {
-        const char* ptr = text;
-        while (*ptr != '\0') {
-            uint32_t cp = decode_utf8(&ptr);
-            if (cp == '\n') extra_lines_count++;
-            else glyph_count++;
-        }
-    }
-
-    gpu_glyph* glyphs = (gpu_glyph*)malloc(
-        sizeof(gpu_glyph) * (glyph_count + caret_count)
-    );
+    gpu_glyph*     glyphs = glyph_count ? (gpu_glyph*)malloc(sizeof(gpu_glyph) * glyph_count) : NULL;
+    arb_text_stop* stops  = out_stops ? (arb_text_stop*)malloc(sizeof(arb_text_stop) * (codepoints + 1)) : NULL;
+    if ((glyph_count && !glyphs) || (out_stops && !stops)) { free(glyphs); free(stops); return; }
 
     const float font_scale = stbtt_ScaleForPixelHeight(&font->font_info, (float)text_data->style->size);
 
@@ -821,43 +866,35 @@ void arb_injection_text_layout(
     const float ascent      = unscaled_ascent * font_scale;
     const float descent     = unscaled_descent * font_scale;
     const float line_gap    = unscaled_line_gap * font_scale;
-    const float line_height = ascent - descent + line_gap;
+    const int   line_px     = (int)(ascent - descent + line_gap + 0.5f);   // Whole pixels, so carets never drift from lines
+    const float line_height = (float)line_px;
 
     const float atlas_base_size = font->font_size_pixels;
     const float atlas_scale = (float)text_data->style->size / atlas_base_size;
 
-    float  pen_x       = 0.0f;
-    float  pen_y       = 0.0f;
-    float  text_width  = 0.0f;
-    size_t glyph_idx   = 0;
-    uint32_t prev_cp   = 0;
-    uint32_t text_idx  = 0;
-    uint32_t caret_idx = 0;
+    float    pen_x      = 0.0f;
+    float    pen_y      = 0.0f;
+    float    text_width = 0.0f;
+    size_t   glyph_idx  = 0;
+    size_t   stop_idx   = 0;
+    int      line       = 0;
+    uint32_t prev_cp    = 0;
 
-    dynamic_glyph_info* caret_info = get_or_bake_glyph(font, '|');
+    // Caret stops: pixels from text top-left, y down; Line k top is k * line_px
+    if (stops) stops[stop_idx++] = (arb_text_stop){ 0, 0, 0, line_px };
 
     const char* ptr = text;
-    while (*ptr != '\0') {
+    while (ptr < end) {
         uint32_t cp = decode_utf8(&ptr);
-
-        while (caret_idx < caret_count && caret_array[caret_idx] == text_idx) {
-            caret_idx++;
-            if (!caret_info)  continue;
-            glyphs[glyph_idx++] = (gpu_glyph){
-                .atlas_position = { caret_info->uv_min_x, caret_info->uv_min_y, caret_info->uv_max_x, caret_info->uv_max_y },
-                .off_x          = pen_x + (caret_info->off_x * atlas_scale),
-                .off_y          = (extra_lines_count * line_height + pen_y) - (caret_info->off_y * atlas_scale),
-                .size_x         = caret_info->size_x * atlas_scale,
-                .size_y         = caret_info->size_y * atlas_scale,
-            };
-        }
+        if (ptr > end) ptr = end;
 
         if (cp == '\n') {
             if (pen_x > text_width) text_width = pen_x;
             pen_x   = 0.0f;
             pen_y  -= line_height;
             prev_cp = 0;
-            text_idx++;
+            line++;
+            if (stops) stops[stop_idx++] = (arb_text_stop){ (size_t)(ptr - text), 0, line * line_px, line_px };
             continue;
         }
 
@@ -879,21 +916,8 @@ void arb_injection_text_layout(
 
         pen_x  += info ? (info->advance * atlas_scale) : (10.0f * atlas_scale);
         prev_cp = cp;
-        text_idx++;
+        if (stops) stops[stop_idx++] = (arb_text_stop){ (size_t)(ptr - text), (int)(pen_x + 0.5f), line * line_px, line_px };
     }
-
-    while (caret_idx < caret_count) {
-        caret_idx++;
-        if (!caret_info) continue;
-        glyphs[glyph_idx++] = (gpu_glyph){
-            .atlas_position = { caret_info->uv_min_x, caret_info->uv_min_y, caret_info->uv_max_x, caret_info->uv_max_y },
-            .off_x          = pen_x + (caret_info->off_x * atlas_scale),
-            .off_y          = (extra_lines_count * line_height + pen_y) - (caret_info->off_y * atlas_scale),
-            .size_x         = caret_info->size_x * atlas_scale,
-            .size_y         = caret_info->size_y * atlas_scale,
-        };
-    }
-    if (caret_count && text_width < 2) text_width  = 2;
 
     if (pen_x > text_width) text_width = pen_x;
     float text_height = -pen_y + ascent;
@@ -901,7 +925,24 @@ void arb_injection_text_layout(
     *out_width  = (int)text_width;
     *out_height = (int)text_height;
     *out_count  = glyph_idx;
-    *out_glyphs = glyphs;
+    *out_glyphs = glyph_idx ? glyphs : NULL;
+    if (!glyph_idx) free(glyphs);
+    if (stops) { *out_stops = stops; *out_stops_count = stop_idx; }
+}
+
+// Clipboard through GLFW; Called by arbor only on copy/cut/paste
+void arb_injection_clipboard_set(const char* utf8, size_t length) {
+    char* copy = (char*)malloc(length + 1);   // GLFW wants a terminated string
+    if (!copy) return;
+    memcpy(copy, utf8, length);
+    copy[length] = '\0';
+    glfwSetClipboardString(window, copy);
+    free(copy);
+}
+
+const char* arb_injection_clipboard_get(void) {
+    const char* text = glfwGetClipboardString(window);
+    return text && text[0] ? text : NULL;
 }
 
 // ===========================
