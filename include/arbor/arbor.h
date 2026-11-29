@@ -114,7 +114,7 @@ typedef struct arb_length {
 
 typedef struct {float m[3][2];} arb_mat3x2;
 
-static inline arb_mat3x2 arb_mat3x2_identity() {
+static inline arb_mat3x2 arb_mat3x2_identity(void) {
     return (arb_mat3x2){{
         {1, 0}, {0, 1}, {0, 0}
     }};
@@ -842,16 +842,21 @@ arb_status arb_cache_free_all_text(
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <limits.h>
 
-/* 
+/*
     Implementation Notes:
     * last_frame_used values reference; Used to clear hashmap from dead nodes
     0     - empty cell
     1     - imposible value, to force garbage collection on all
     2     - tombstone
-    3-255 - rendered at frame of index
+    3-255 - rendered at frame of index; Previous frame is frame_before(frame_index)
     * slot not used in previous frame is revived as new (HASHMAP_SLOT_REVIVE),
-        so cache state is reseted every time node disappers from the tree
+        so cache state is reset every time node disappears from the tree
+    * flatten pass is the only one inserting into hashmaps; Text and render passes only find slots flatten touched
+    * emergency jumps: hashmap grow moves slots, so flatten pass is restarted; Allocation failure aborts the update
+        Arena growth is not an emergency - frames are copied by value and kept data is addressed by offset
+    * so update, text, layout and render passes run exactly once per frame
 */
 
 #define LAST_FRAME_USED_EMPTY      0
@@ -859,10 +864,14 @@ arb_status arb_cache_free_all_text(
 #define LAST_FRAME_USED_TOMBSTONE  2
 #define LAST_FRAME_USED_FIRST      3
 
+// Frame index before given one; Indices wrap from 255 to LAST_FRAME_USED_FIRST
+static inline unsigned char frame_before(unsigned char frame) {
+    return frame == LAST_FRAME_USED_FIRST ? UCHAR_MAX : (unsigned char)(frame - 1);
+}
+
 // ===========================
 // Math helpers
 
-static inline int min_int(int a, int b) { return a < b ? a : b; }
 static inline int max_int(int a, int b) { return a < b ? b : a; }
 
 static inline int limit_length(int length, arb_length limits) {
@@ -967,9 +976,7 @@ typedef struct cache_slot {
 typedef struct text_cache_slot {
     node_stable_index       key;
     unsigned char           last_frame_used;
-    unsigned char           last_frame_rebuild;
-    int                     text_width;
-    int                     text_height;
+    unsigned char           is_built;           // Text was laid out; 0 on new or revived slot
     void*                   allocation;
     arb_text_stop*          stops;              // Heap, stable across hashmap grows; Only for selectable texts
     size_t                  stops_count;
@@ -990,10 +997,9 @@ typedef struct text_query {
 } text_query;
 
 typedef struct input_box {
-    node_stable_index       owner;
     arb_node_update_func    handle;
     cache_slot*             slot;
-    const void*             variable;
+    const void*             data;               // Node data, resolved at flatten
     storage_cache_slot*     storage;
     int                     clip_index;
     short                   depth_index;
@@ -1005,9 +1011,8 @@ struct arb_cache {
     int                     resolution_x;
     int                     resolution_y;
     unsigned char           frame_index;
-    unsigned char           prev_frame_index;
 
-    // Emergency jump to update function
+    // Emergency jump to update function, set before flatten pass
     // Return with emergency_jump_flag flag
     // respective to error class
     jmp_buf                 emergency;
@@ -1064,11 +1069,11 @@ struct arb_cache {
     size_t                  flatten_tree_count;
     cache_slot**            flatten_tree_slots;
     storage_cache_slot**    flatten_tree_storages;
-    const void**            flatten_tree_variables;
+    const void**            flatten_tree_datas;     // Node data, resolved once per frame
     size_t*                 flatten_tree_subtrees;
 
     // Arena - working stack of passes, any type
-    // Grow causes emergency jump, as hashmaps do
+    // Grow moves it - pointers into arena are valid until next push
     size_t                  arena_capacity;
     size_t                  arena_size;
     char*                   arena;
@@ -1077,7 +1082,7 @@ struct arb_cache {
     arb_input_state         previous_frame_input_state;
 };
 
-arb_cache* arb_create_cache() {
+arb_cache* arb_create_cache(void) {
     arb_cache* cache = calloc(1, sizeof(arb_cache));
     if (cache) cache->frame_index = LAST_FRAME_USED_FIRST;
     return cache;
@@ -1193,7 +1198,7 @@ static SLOT_TYPE* PREFIX##_hashmap_get(                                         
         else if (                                                               \
             slot->key.node == key.node && slot->key.instance == key.instance    \
         ) {                                                                     \
-            if (time != cache->frame_index && time != cache->prev_frame_index)  \
+            if (time != cache->frame_index && time != frame_before(cache->frame_index)) \
                 HASHMAP_SLOT_REVIVE(slot);  /* Absent last frame - as new */    \
             slot->last_frame_used = cache->frame_index; return slot;            \
         }                                                                       \
@@ -1219,7 +1224,7 @@ static void PREFIX##_hashmap_garbage_collect(arb_cache* cache) {                
 // Cache slots hashmap; Revived slot keeps values, but all passes rerun
 #define HASHMAP_SLOT_DESTRUCTOR(slot_ptr)
 #define HASHMAP_SLOT_REVIVE(slot_ptr) { slot_ptr->clean = 0; }
-DEFINE_HASHMAP_FUNCS(cache, cache_slot, cache_slots, cache_capacity, cache_fill); 
+DEFINE_HASHMAP_FUNCS(cache, cache_slot, cache_slots, cache_capacity, cache_fill) 
 #undef HASHMAP_SLOT_DESTRUCTOR
 #undef HASHMAP_SLOT_REVIVE
 
@@ -1231,9 +1236,9 @@ static int text_free_request_cache_push(arb_cache*, arb_text_free_request);
 }
 
 // Revived text is rebuilt; Old allocation is freed by create_text_request
-#define HASHMAP_SLOT_REVIVE(slot_ptr) { slot_ptr->last_frame_rebuild = 0; }
+#define HASHMAP_SLOT_REVIVE(slot_ptr) { slot_ptr->is_built = 0; }
 
-DEFINE_HASHMAP_FUNCS(text_cache, text_cache_slot, text_cache_slots, text_cache_capacity, text_cache_fill);
+DEFINE_HASHMAP_FUNCS(text_cache, text_cache_slot, text_cache_slots, text_cache_capacity, text_cache_fill)
 #undef HASHMAP_SLOT_DESTRUCTOR
 #undef HASHMAP_SLOT_REVIVE
 
@@ -1243,7 +1248,7 @@ DEFINE_HASHMAP_FUNCS(text_cache, text_cache_slot, text_cache_slots, text_cache_c
 #define HASHMAP_SLOT_REVIVE(slot_ptr) \
     { if (slot_ptr->allocation) memset(slot_ptr->allocation, 0, slot_ptr->bytes); }
 
-DEFINE_HASHMAP_FUNCS(storage_cache, storage_cache_slot, storage_cache_slots, storage_cache_capacity, storage_cache_fill);
+DEFINE_HASHMAP_FUNCS(storage_cache, storage_cache_slot, storage_cache_slots, storage_cache_capacity, storage_cache_fill)
 #undef HASHMAP_SLOT_DESTRUCTOR
 #undef HASHMAP_SLOT_REVIVE
 
@@ -1269,27 +1274,27 @@ static int PREFIX##_cache_push(arb_cache* cache, ELEMENT_TYPE element) {        
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     text_free_request, arb_text_free_request, text_free_requests, text_free_requests_capacity, text_free_requests_count
-);
+)
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     text_alloc_request, arb_text_alloc_request, text_alloc_requests, text_alloc_requests_capacity, text_alloc_requests_count
-);
+)
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     draw_request, arb_draw_request, draw_requests, draw_requests_capacity, draw_requests_count
-);
+)
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     clipbox_request, arb_clipbox_request, clipbox_requests, clipbox_requests_capacity, clipbox_requests_count
-);
+)
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     input_box, input_box, input_boxes, input_boxes_capacity, input_boxes_count
-);
+)
 
 DEFINE_DYNAMIC_ARRAY_FUNCS(
     text_query, text_query, text_queries, text_queries_capacity, text_queries_count
-);
+)
 
 static inline void free_cached_text_alloc_requests(arb_cache* cache) {
     for (size_t i = 0; i < cache->text_alloc_requests_count; i++) {
@@ -1302,7 +1307,7 @@ static inline void free_cached_text_alloc_requests(arb_cache* cache) {
 
 #define ARENA_ALIGN(bytes) (((bytes) + _Alignof(max_align_t) - 1) & ~(_Alignof(max_align_t) - 1))
 
-// Always emergency jumps
+// Moves arena; Emergency jumps only on allocation failure
 static void arena_grow(arb_cache* cache, size_t bytes) {
     size_t new_cap = cache->arena_capacity ? cache->arena_capacity : 64;
     while (new_cap < bytes) new_cap *= 2;
@@ -1312,13 +1317,12 @@ static void arena_grow(arb_cache* cache, size_t bytes) {
 
     cache->arena          = new_arena;
     cache->arena_capacity = new_cap;
-    longjmp(cache->emergency, emergency_jump_flag_grow_occured);
 }
 
-// Definies two functions:
+// Defines two functions:
 // ELEMENT_TYPE* PREFIX##_arena_push (arb_cache* cache, size_t count);
 // ELEMENT_TYPE* PREFIX##_arena_pop  (arb_cache* cache, size_t count);
-// Push may cause emergency jump; Pop returns popped elements, valid until next push
+// Push may move arena; Returned pointers are valid until next push, keep offsets across pushes
 #define DEFINE_ARENA_FUNCS(PREFIX, ELEMENT_TYPE)                                                \
 static ELEMENT_TYPE* PREFIX##_arena_push(arb_cache* cache, size_t count) {                      \
     size_t bytes = ARENA_ALIGN(count * sizeof(ELEMENT_TYPE));                                   \
@@ -1335,7 +1339,7 @@ static ELEMENT_TYPE* PREFIX##_arena_pop(arb_cache* cache, size_t count) {       
 // Cache flatten tree
 
 static void flatten_tree_cache_free(arb_cache* cache) {
-    free(cache->flatten_tree_variables);    cache->flatten_tree_variables = NULL;
+    free(cache->flatten_tree_datas);        cache->flatten_tree_datas = NULL;
     free(cache->flatten_tree_slots);        cache->flatten_tree_slots = NULL;
     free(cache->flatten_tree_storages);     cache->flatten_tree_storages = NULL;
     free(cache->flatten_tree_subtrees);     cache->flatten_tree_subtrees = NULL;
@@ -1351,7 +1355,7 @@ static void flatten_tree_cache_push(
     arb_cache*              cache,
     cache_slot*             slot,
     storage_cache_slot*     storage,
-    const void*             variable
+    const void*             data
 ) {
     if (cache->flatten_tree_count >= cache->flatten_tree_capacity) {
         size_t new_cap = cache->flatten_tree_capacity ? cache->flatten_tree_capacity * 2 : 64;
@@ -1364,7 +1368,7 @@ static void flatten_tree_cache_push(
             if (!new_ptr) longjmp(cache->emergency, emergency_jump_flag_allocation_failure); \
             cache->flatten_tree_##ARRAY = new_ptr;  \
         } while (0)
-        ARRAY_REALLOC(variables);
+        ARRAY_REALLOC(datas);
         ARRAY_REALLOC(slots);
         ARRAY_REALLOC(storages);
         ARRAY_REALLOC(subtrees);
@@ -1374,7 +1378,7 @@ static void flatten_tree_cache_push(
     }
 
     size_t index = cache->flatten_tree_count;
-    cache->flatten_tree_variables[index]= variable;
+    cache->flatten_tree_datas[index]    = data;
     cache->flatten_tree_slots[index]    = slot;
     cache->flatten_tree_storages[index] = storage;
     cache->flatten_tree_count++;
@@ -1451,18 +1455,16 @@ static inline storage_cache_slot* storage_cache_hashmap_get_with_alloc(
 }
 
 static void* safe_storage_slot_get_allocation(storage_cache_slot* slot) {
-    if (slot == NULL) return NULL; return slot->allocation;
+    return slot ? slot->allocation : NULL;
 }
 
 // ===========================
 // Text layout generation
 
-static void create_text_request(arb_cache* cache, text_cache_slot* slot, const arb_text_data* tdata) {
-    // The text was alredy rebuilt in this frame; Discard to avoid dumb work and memory leak
-    // (may happen when same [node, instance] pair is used multiple times in single frame)
-    if (slot->last_frame_rebuild == cache->frame_index) return;
-    slot->last_frame_rebuild = cache->frame_index;
-
+// Lays out text, queues free of outdated allocation and alloc of new one; Out laid pixel size
+// Called once per text per frame - text pass runs once and flatten skips identities reached twice
+static void create_text_request(arb_cache* cache, text_cache_slot* slot, const arb_text_data* tdata, int* width, int* height) {
+    slot->is_built = 1;
     if (slot->allocation) { // Request client to free outdated allocation
         text_free_request_cache_push(cache, (arb_text_free_request){.text_pointer = slot->allocation});
     }
@@ -1480,7 +1482,7 @@ static void create_text_request(arb_cache* cache, text_cache_slot* slot, const a
     free(slot->stops); slot->stops = NULL; slot->stops_count = 0;
 
     arb_injection_text_layout(
-        tdata, length, 0, &alloc_req.glyphs_count, &alloc_req.glyphs, &slot->text_width, &slot->text_height,
+        tdata, length, 0, &alloc_req.glyphs_count, &alloc_req.glyphs, width, height,
         selectable ? &slot->stops_count : NULL, selectable ? &slot->stops : NULL
     );
     if (!slot->stops) slot->stops_count = 0;
@@ -1491,7 +1493,7 @@ static void create_text_request(arb_cache* cache, text_cache_slot* slot, const a
         slot->allocation = NULL; // Old handle was queued for free, do not draw it
     }
     else {
-        slot->text_width = 0; slot->text_height = 0;
+        *width = 0; *height = 0;
         slot->allocation = NULL; // Free is pushed, there will be no overwrite by allocation
     }
 }
@@ -1532,13 +1534,7 @@ static void update_pass(
             clipbox_index = req.parent;
         }
 
-        args.node_data = get_node_data(
-            ibox->owner.node, 
-            ibox->owner.instance, 
-            ibox->variable, 
-            ibox->storage
-        );
-
+        args.node_data    = ibox->data;
         args.storage_data = safe_storage_slot_get_allocation(ibox->storage);
         args.node_state   = &ibox->slot->value_state;
         args.hovered     = cursor_inside && !ever_was_inside;
@@ -1557,8 +1553,8 @@ static void update_pass(
 
 // ===========================
 // Flatten Pass
-// Builds dfs preorder flatten tree; Only pass inserting into hashmaps
-// Dirtiness is kept in slots clean masks, so redo after emergency jump is safe
+// Builds dfs preorder flatten tree; Only pass inserting into hashmaps, touches every slot of the frame
+// Dirtiness is kept in slots clean masks, so restart after emergency jump is safe
 
 typedef struct flatten_frame {
     const arb_node*         node;       // Next sibling to visit
@@ -1579,6 +1575,7 @@ static void flatten_pass(
     invalidation_mask   forced
 ) {
     flatten_tree_cache_clear(cache);
+    cache->arena_size = 0;
     *flatten_frame_arena_push(cache, 1) = (flatten_frame){
         .node = root, .parent = FLATTEN_NO_PARENT, .scope = arb_invalidation_flag_all
     };
@@ -1610,12 +1607,12 @@ static void flatten_pass(
         if (is_duplicate) continue;
 
         // Visit node
-        size_t index = slot->flatten_index = cache->flatten_tree_count;
-        flatten_tree_cache_push(cache, slot, f.storage, f.variable);
+        const void* data  = get_node_data(node, f.instance, f.variable, f.storage);
+        size_t      index = slot->flatten_index = cache->flatten_tree_count;
+        flatten_tree_cache_push(cache, slot, f.storage, data);
         slot->clean &= ~(f.scope | forced);
 
         // Children context
-        const void*   data  = get_node_data(node, f.instance, f.variable, f.storage);
         flatten_frame child = {
             get_node_child(node, f.instance, f.variable, f.storage), f.instance, f.variable, f.storage, index, 0, f.scope
         };
@@ -1628,16 +1625,11 @@ static void flatten_pass(
             if (inv && inv->flag_consumable_ptr) child.scope |= *inv->flag_consumable_ptr;
             child.scope &= arb_invalidation_flag_all;
         }
-        else if (node->type == &arb_text_type && !text_cache_hashmap_get(cache, slot->key)->last_frame_rebuild) {
-            slot->clean = 0; // Never built
+        else if (node->type == &arb_text_type && !text_cache_hashmap_get(cache, slot->key)->is_built) {
+            slot->clean = 0; // Never built, or freed by arb_cache_free_all_text
         }
         *flatten_frame_arena_push(cache, 1) = child;
     }
-}
-
-static inline const void* flatten_tree_data(arb_cache* cache, size_t i) {
-    const cache_slot* slot = cache->flatten_tree_slots[i];
-    return get_node_data(slot->key.node, slot->key.instance, cache->flatten_tree_variables[i], cache->flatten_tree_storages[i]);
 }
 
 // ===========================
@@ -1658,7 +1650,7 @@ static void layout_call(arb_cache* cache, size_t i, arb_node_layout_func func, f
     for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) *child++ = &cache->flatten_tree_slots[c]->value_state;
 
     func(&(arb_node_layout_func_arguments){
-        .node_data          = flatten_tree_data(cache, i),
+        .node_data          = cache->flatten_tree_datas[i],
         .storage_data       = safe_storage_slot_get_allocation(cache->flatten_tree_storages[i]),
         .resolution_x       = cache->resolution_x,
         .resolution_y       = cache->resolution_y,
@@ -1671,21 +1663,23 @@ static void layout_call(arb_cache* cache, size_t i, arb_node_layout_func func, f
 }
 
 // Text pass, rebuilds dirty texts; On size change marks own measure
+// Size is compared with measured lengths, which differ from laid size only for nodes with length flags (then always marked)
 static void text_pass(arb_cache* cache) {
     for (size_t i = 0; i < cache->flatten_tree_count; i++) {
         cache_slot* slot = cache->flatten_tree_slots[i];
         if (slot->key.node->type != &arb_text_type || slot->clean & invalidation_flag_bit_text) continue;
 
-        const arb_text_data* tdata = flatten_tree_data(cache, i);
+        const arb_text_data* tdata = cache->flatten_tree_datas[i];
         if (!tdata || !tdata->style || !tdata->text) continue;
 
-        text_cache_slot* text = text_cache_hashmap_get(cache, slot->key);
-        int width = text->text_width, height = text->text_height;
-        create_text_request(cache, text, tdata);
-        if (width == text->text_width && height == text->text_height) continue;
+        int width, height;
+        create_text_request(cache, text_cache_hashmap_get(cache, slot->key), tdata, &width, &height);
+        arb_length measured_width = {width, width, 1.0f}, measured_height = {height, height, 1.0f};
+        if (!memcmp(&measured_width,  &slot->value_state.measured_width,  sizeof measured_width) &&
+            !memcmp(&measured_height, &slot->value_state.measured_height, sizeof measured_height)) continue;
 
-        slot->value_state.measured_width  = (arb_length){text->text_width,  text->text_width,  1.0f};
-        slot->value_state.measured_height = (arb_length){text->text_height, text->text_height, 1.0f};
+        slot->value_state.measured_width  = measured_width;
+        slot->value_state.measured_height = measured_height;
         slot->clean &= ~(arb_invalidation_flag_width_measure | invalidation_flag_bit_reported);
     }
 }
@@ -1718,6 +1712,7 @@ static void PREFIX##_pass(arb_cache* cache, float delta_time) {                 
 // Definies function:
 // void PREFIX##_pass(arb_cache* cache, float delta_time)
 // Top-down; clamp own given -> own function; Marks children whose given changed
+// Children given snapshot is read back by offset, layout call may move arena
 #define DISTRIBUTE_PASS(PREFIX, BIT, FLAG, GIVEN, MEASURED)                                     \
 static void PREFIX##_pass(arb_cache* cache, float delta_time) {                                 \
     cache_slot** slots = cache->flatten_tree_slots; const size_t* subtrees = cache->flatten_tree_subtrees; \
@@ -1726,9 +1721,10 @@ static void PREFIX##_pass(arb_cache* cache, float delta_time) {                 
         if (slot->clean & BIT) continue;                                                        \
         slot->value_state.GIVEN = limit_length(slot->value_state.GIVEN, slot->value_state.MEASURED); \
 \
-        int* given = int_arena_push(cache, slot->value_child_count), *g = given;                \
-        for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) *g++ = slots[c]->value_state.GIVEN; \
+        size_t at = cache->arena_size; int* given = int_arena_push(cache, slot->value_child_count); \
+        for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) *given++ = slots[c]->value_state.GIVEN; \
         layout_call(cache, i, slot->key.node->type->PREFIX, delta_time);                        \
+        given = (int*)(cache->arena + at);                                                      \
         for (size_t c = i + 1; c < i + subtrees[i]; c += subtrees[c]) {                         \
             if (slots[c]->value_state.GIVEN != *given++) slots[c]->clean &= ~FLAG;              \
         }                                                                                       \
@@ -1762,7 +1758,7 @@ static void position_pass(arb_cache* cache, float delta_time) {
         slot->clean = arb_invalidation_flag_all | invalidation_flag_bit_reported;
 
         if (slot->key.node->type != &arb_invalidation_type) continue;
-        const arb_invalidation_data* inv = flatten_tree_data(cache, i);
+        const arb_invalidation_data* inv = cache->flatten_tree_datas[i];
         if (inv && inv->flag_consumable_ptr) *inv->flag_consumable_ptr = arb_invalidation_flag_none;
     }
 }
@@ -1893,7 +1889,7 @@ static void render_pass(arb_cache* cache, float delta_time) {
         size_t                 i     = f.next;
         cache_slot*            slot  = cache->flatten_tree_slots[i];
         const arb_node*        node  = slot->key.node;
-        const void*            data  = flatten_tree_data(cache, i);
+        const void*            data  = cache->flatten_tree_datas[i];
         arb_node_layout_state* state = &slot->value_state;
         storage_cache_slot*    stor  = cache->flatten_tree_storages[i];
 
@@ -1972,9 +1968,8 @@ static void render_pass(arb_cache* cache, float delta_time) {
 
         // Yield input boxes
         input_box ibox = {
-            .owner          = slot->key,
             .slot           = slot,
-            .variable       = cache->flatten_tree_variables[i],
+            .data           = data,
             .storage        = stor,
             .clip_index     = f.clip_index,
             .depth_index    = f.depth_index,
@@ -2024,16 +2019,6 @@ static inline int helper_input_boxes_greater_depth(const void* av, const void* b
     return 0;
 }
 
-// Helper for free requests compare with qsort
-// Have propery that NULL pointer are left at end
-static inline int helper_free_requests_compare_value(const void* av, const void* bv) {
-    const arb_text_free_request* a = (const arb_text_free_request*)av;
-    const arb_text_free_request* b = (const arb_text_free_request*)bv;
-    if ((uintptr_t)a->text_pointer > (uintptr_t)b->text_pointer) return -1;
-    if ((uintptr_t)a->text_pointer < (uintptr_t)b->text_pointer) return  1;
-    return 0;
-}
-
 // ===========================
 // Cache Update
 
@@ -2057,30 +2042,25 @@ arb_status arb_cache_update(
     const invalidation_mask forced = (cache->resolution_x != resolution_x || cache->resolution_y != resolution_y)
         ? arb_invalidation_flag_all : arb_invalidation_flag_none;
 
-    // Emergency fallback
-    // May happen when hashmap or arena grows, invalidating all pointers, then we redo everything but first attempt part
-    // May happen when allocation failed, then we opt-out
-    volatile int redo = 0;
-    if (setjmp(cache->emergency) == emergency_jump_flag_allocation_failure) {
-        return arb_status_allocation_failed;
-    }
-
-    // First attempt - update UI, handle input; Text requests survive redo
-    if (!redo) {
-        redo = 1;
-        free_cached_text_alloc_requests(cache);
-        cache->resolution_x                 = resolution_x;
-        cache->resolution_y                 = resolution_y;
-        cache->text_free_requests_count     = 0;
-        update_pass(cache, input_state, delta_time);
-    }
+    // Update UI, handle input on last frame input boxes; Runs once, before flatten may move slots
+    free_cached_text_alloc_requests(cache);
+    cache->resolution_x                 = resolution_x;
+    cache->resolution_y                 = resolution_y;
+    cache->text_free_requests_count     = 0;
+    update_pass(cache, input_state, delta_time);
 
     // Init state
-    cache->arena_size                   = 0;
     cache->draw_requests_count          = 0;
     cache->clipbox_requests_count       = 0;
     cache->input_boxes_count            = 0;
     cache->text_queries_count           = 0;   // Update pass done with them; Text pass may free stops
+
+    // Emergency fallback
+    // Hashmap grow moves slots - jumps here to restart flatten, the only pass inserting into hashmaps
+    // Allocation failure - opt out
+    if (setjmp(cache->emergency) == emergency_jump_flag_allocation_failure) {
+        return arb_status_allocation_failed;
+    }
 
     // Generate flat traversal order
     flatten_pass(cache, root, forced);
@@ -2115,24 +2095,7 @@ arb_status arb_cache_update(
     }
 
     // Pick next frame index
-    cache->prev_frame_index = cache->frame_index;
     cache->frame_index++; if (cache->frame_index < LAST_FRAME_USED_FIRST) cache->frame_index = LAST_FRAME_USED_FIRST;
-
-    // Remove duplicate text_free_requests - those may appear when two diffent 
-    // branches IDIR to same text node (same node ptr, same instance ptr)
-    if (cache->text_free_requests_count > 1) qsort(  // Sort to put duplicated together
-        cache->text_free_requests, cache->text_free_requests_count, 
-        sizeof(arb_text_free_request), helper_free_requests_compare_value
-    );
-    size_t erased_requests = 0; for (size_t i = 1; i < cache->text_free_requests_count; i++) {
-        if (cache->text_free_requests[i-1].text_pointer == cache->text_free_requests[i].text_pointer) {
-            cache->text_free_requests[i-1].text_pointer = NULL; erased_requests++;
-        }
-    }
-    if (erased_requests) qsort(  // Sort to put NULLs at the end
-        cache->text_free_requests, cache->text_free_requests_count, 
-        sizeof(arb_text_free_request), helper_free_requests_compare_value
-    );
 
     // Return upload access
     *out_requests = (arb_requests){
@@ -2145,7 +2108,7 @@ arb_status arb_cache_update(
         .maximum_x           = root_state->measured_width.max,
         .maximum_y           = root_state->measured_height.max,
 
-        .text_free_count     = cache->text_free_requests_count - erased_requests,
+        .text_free_count     = cache->text_free_requests_count,
         .text_free_requests  = cache->text_free_requests,
 
         .text_alloc_count    = cache->text_alloc_requests_count,
@@ -2710,8 +2673,8 @@ const arb_type arb_column_type = {
 // Button Structure
 
 typedef struct button_storage {
-    int          pressed;
-    arb_box_data current;
+    int                 pressed;    // Press started on button and is held
+    const arb_box_data* current;    // Style box drawn, read by box node through indirection
 } button_storage;
 
 static void button_cursor_func(const arb_node_update_func_arguments* args) {
@@ -2728,30 +2691,30 @@ static void button_cursor_func(const arb_node_update_func_arguments* args) {
 
     if (just_pressed && args->hovered) {  // press started
         stor->pressed = 1;
-        stor->current = *style->pressed_style;
+        stor->current = style->pressed_style;
         if (target->on_clicked) target->on_clicked(target->payload);
         args->mutable->cursor.left_down = 0;
     }
     else if (crr.left_down && stor->pressed) {    // held
-        stor->current = *style->pressed_style;
+        stor->current = style->pressed_style;
         if (target->on_held) target->on_held(target->payload);
         args->mutable->cursor.left_down = 0;
     }
     else if (just_released && stor->pressed) {   // released
         stor->pressed = 0;
-        if (args->hovered) stor->current = *style->hovered_style;
-        else stor->current = *style->default_style;
+        if (args->hovered) stor->current = style->hovered_style;
+        else stor->current = style->default_style;
         if (target->on_released)  target->on_released(target->payload);
     }
-    else if (args->hovered) stor->current = *style->hovered_style;    // hover
-    else stor->current = *style->default_style;  // idle
+    else if (args->hovered) stor->current = style->hovered_style;    // hover
+    else stor->current = style->default_style;  // idle
 }
 
 const arb_node arb_button_structure[] = {
     ARB_NODE(arb_storage_type,       arb_flag_none, sizeof(button_storage)),
     ARB_NODE(arb_input_handle_type, arb_flag_none, button_cursor_func),
     ARB_NODE(arb_input_call_type,   arb_flag_instanced_data, 0),
-    ARB_NODE(arb_box_type, arb_flag_storaged_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height, offsetof(button_storage, current)),
+    ARB_NODE(arb_box_type, arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height, offsetof(button_storage, current)),
     ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_button_data, child))
 };
 
@@ -2759,13 +2722,12 @@ const arb_node arb_button_structure[] = {
 // Scrollbox Common
 
 typedef struct scrollbox_storage {
-    int position;
-    int is_during_drag;
-    int handle_drag;
-    int display_pixels;
-    int content_pixels;
-    int last_content_offset;
-    arb_box_data current_handle_style;
+    int                 position;               // Scroll position; Clamped into content offset by *_scrollbox_offset
+    int                 is_during_drag;         // Handle drag in progress
+    int                 handle_drag;            // Cursor pixel at last drag frame
+    int                 display_pixels;         // Scroller given length, probed at position pass
+    int                 content_pixels;         // Content given length, probed at position pass
+    const arb_box_data* current_handle_style;   // Handle style box drawn, read by box node through indirection
 } scrollbox_storage;
 
 // ===========================
@@ -2774,17 +2736,15 @@ typedef struct scrollbox_storage {
 static const float scroll_speed_vertical = 2500;
 
 static void vertical_scrollbox_scroll_cursor_func(const arb_node_update_func_arguments* args) {
-    const arb_scrollbox_data* data = args->node_data; scrollbox_storage* stor = args->storage_data;
+    scrollbox_storage* stor = args->storage_data;
     if (args->raw_hovered) {
         float pixel_change = args->mutable->cursor.scroll_delta * args->delta_time * scroll_speed_vertical;
         stor->position -= pixel_change;
     }
 }
 
-static void vertical_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
-    const arb_scrollbox_data* data = args->node_data; scrollbox_storage* stor = args->storage_data;
-
-    // Calculate offset
+// Content offset from scroll position, clamping position into content range; Idempotent, called by both transforms
+static int vertical_scrollbox_offset(scrollbox_storage* stor) {
     int offset_to_align = -stor->content_pixels / 2;  // start offseting from align - hardcoded top
     int total_offset    = offset_to_align + stor->position;
 
@@ -2805,15 +2765,12 @@ static void vertical_scrollbox_transform_func(const arb_node_transform_func_argu
             stor->position = -max_offset - offset_to_align;
         }
     }
+    return total_offset;
+}
 
-    // Offset transform
-    *args->transform = arb_mat3x2_offset(*args->transform, 0, 2 * (float)total_offset / args->resolution_y);
-    stor->last_content_offset = total_offset;
-
-    // Calculate handle size
-    float diplayed_portion = stor->content_pixels ? (float)stor->display_pixels / stor->content_pixels : 0.0f;
-    float handle_height    = stor->display_pixels * diplayed_portion;
-    if (handle_height > stor->display_pixels) handle_height = stor->display_pixels;
+static void vertical_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
+    scrollbox_storage* stor = args->storage_data;
+    *args->transform = arb_mat3x2_offset(*args->transform, 0, 2 * (float)vertical_scrollbox_offset(stor) / args->resolution_y);
 }
 
 static void vertical_scrollbox_position(const arb_node_layout_func_arguments* args) {
@@ -2858,7 +2815,7 @@ static void vertical_scrollbox_handle_transform_func(const arb_node_transform_fu
         // Find current lerp alpha of content between ends
         float begin = (stor->content_pixels - stor->display_pixels) / 2;
         float end   = -begin;
-        float alpha = (stor->last_content_offset - begin) / (end -  begin);
+        float alpha = (vertical_scrollbox_offset(stor) - begin) / (end - begin);
 
         // Apply alpha to handle movement
         begin = -(stor->display_pixels / 2) + (height / 2);
@@ -2880,10 +2837,10 @@ static void vertical_scrollbox_handle_cursor_func(const arb_node_update_func_arg
     scrollbox_storage*         stor  = args->storage_data;
 
     // Reset style
-    stor->current_handle_style = *style->default_style;
+    stor->current_handle_style = style->default_style;
 
     // Set style to hovered if hovered
-    if (args->hovered) stor->current_handle_style = *style->hovered_style;
+    if (args->hovered) stor->current_handle_style = style->hovered_style;
 
     // Scroll by draging handle
     int left_pressed = args->mutable->cursor.left_down;
@@ -2895,7 +2852,7 @@ static void vertical_scrollbox_handle_cursor_func(const arb_node_update_func_arg
             pixels_change = (int)(pixels_change * ratio);
 
             stor->position -= pixels_change;
-            stor->current_handle_style = *style->pressed_style;
+            stor->current_handle_style = style->pressed_style;
 
             stor->handle_drag = cursor_y;
             args->mutable->cursor.left_down = 0;   // Consume left click
@@ -2919,7 +2876,7 @@ static const arb_type vertical_scrollbox_handle_type = {
     .update     = vertical_scrollbox_handle_cursor_func
 };
 
-const arb_node vertical_scrollbox_main_body[] = {
+static const arb_node vertical_scrollbox_main_body[] = {
     // Align node
     ARB_NODE(arb_align_type, arb_flag_ignore_max_height, &(arb_align_data){
         .horizontal_align = 0,
@@ -2930,7 +2887,7 @@ const arb_node vertical_scrollbox_main_body[] = {
     ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_scrollbox_data, child))
 };
 
-const arb_node vertical_scrollbox_handle[] = {
+static const arb_node vertical_scrollbox_handle[] = {
     // Require handle width
     ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
         .flag  = arb_sizebox_overwrite_all_width,
@@ -2941,7 +2898,7 @@ const arb_node vertical_scrollbox_handle[] = {
     // Handle visual
     ARB_NODE(
         arb_box_type,
-        arb_flag_storaged_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
+        arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
         offsetof(scrollbox_storage, current_handle_style)
     ),
     ARB_LAST
@@ -2971,17 +2928,15 @@ const arb_node arb_vertical_scrollbox_structure[] = {
 static const float scroll_speed_horizontal = 3500;
 
 static void horizontal_scrollbox_scroll_cursor_func(const arb_node_update_func_arguments* args) {
-    const arb_scrollbox_data* data = args->node_data; scrollbox_storage* stor = args->storage_data;
+    scrollbox_storage* stor = args->storage_data;
     if (args->raw_hovered) {
         float pixel_change = args->mutable->cursor.scroll_delta * args->delta_time * scroll_speed_horizontal;
         stor->position += pixel_change;
     }
 }
 
-static void horizontal_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
-    scrollbox_storage* stor = args->storage_data;
-
-    // Calculate offset
+// Content offset from scroll position, clamping position into content range; Idempotent, called by both transforms
+static int horizontal_scrollbox_offset(scrollbox_storage* stor) {
     int offset_to_align = stor->content_pixels / 2;  // start offseting from align - hardcoded left
     int total_offset    = offset_to_align + stor->position;
 
@@ -3002,15 +2957,12 @@ static void horizontal_scrollbox_transform_func(const arb_node_transform_func_ar
             stor->position = -max_offset - offset_to_align;
         }
     }
+    return total_offset;
+}
 
-    // Offset transform
-    *args->transform = arb_mat3x2_offset(*args->transform, 2 * (float)total_offset / args->resolution_x, 0);
-    stor->last_content_offset = total_offset;
-
-    // Calculate handle size
-    float diplayed_portion = stor->content_pixels ? (float)stor->display_pixels / stor->content_pixels : 0.0f;
-    float handle_width     = stor->display_pixels * diplayed_portion;
-    if (handle_width > stor->display_pixels) handle_width = stor->display_pixels;
+static void horizontal_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
+    scrollbox_storage* stor = args->storage_data;
+    *args->transform = arb_mat3x2_offset(*args->transform, 2 * (float)horizontal_scrollbox_offset(stor) / args->resolution_x, 0);
 }
 
 static void horizontal_scrollbox_position(const arb_node_layout_func_arguments* args) {
@@ -3055,7 +3007,7 @@ static void horizontal_scrollbox_handle_transform_func(const arb_node_transform_
         // Find current lerp alpha of content between ends
         float begin = (stor->content_pixels - stor->display_pixels) / 2;
         float end   = -begin;
-        float alpha = (stor->last_content_offset - begin) / (end -  begin);
+        float alpha = (horizontal_scrollbox_offset(stor) - begin) / (end - begin);
 
         // Apply alpha to handle movement
         begin = -(stor->display_pixels / 2) + (width / 2);
@@ -3077,10 +3029,10 @@ static void horizontal_scrollbox_handle_cursor_func(const arb_node_update_func_a
     scrollbox_storage*          stor  = args->storage_data;
 
     // Reset style
-    stor->current_handle_style = *style->default_style;
+    stor->current_handle_style = style->default_style;
 
     // Set style to hovered if hovered
-    if (args->hovered) stor->current_handle_style = *style->hovered_style;
+    if (args->hovered) stor->current_handle_style = style->hovered_style;
 
     // Scroll by draging handle
     int left_pressed = args->mutable->cursor.left_down;
@@ -3092,7 +3044,7 @@ static void horizontal_scrollbox_handle_cursor_func(const arb_node_update_func_a
             pixels_change = (int)(pixels_change * ratio);
 
             stor->position += pixels_change;
-            stor->current_handle_style = *style->pressed_style;
+            stor->current_handle_style = style->pressed_style;
 
             stor->handle_drag = cursor_x;
             args->mutable->cursor.left_down = 0;   // Consume left click
@@ -3116,7 +3068,7 @@ static const arb_type horizontal_scrollbox_handle_type = {
     .update     = horizontal_scrollbox_handle_cursor_func
 };
 
-const arb_node horizontal_scrollbox_main_body[] = {
+static const arb_node horizontal_scrollbox_main_body[] = {
     // Align node
     ARB_NODE(arb_align_type, arb_flag_ignore_max_width, &(arb_align_data){
         .horizontal_align = 0,
@@ -3127,7 +3079,7 @@ const arb_node horizontal_scrollbox_main_body[] = {
     ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_scrollbox_data, child))
 };
 
-const arb_node horizontal_scrollbox_handle[] = {
+static const arb_node horizontal_scrollbox_handle[] = {
     // Require handle height
     ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
         .flag   = arb_sizebox_overwrite_all_height,
@@ -3138,7 +3090,7 @@ const arb_node horizontal_scrollbox_handle[] = {
     // Handle visual
     ARB_NODE(
         arb_box_type,
-        arb_flag_storaged_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
+        arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
         offsetof(scrollbox_storage, current_handle_style)
     ),
     ARB_LAST
@@ -3166,9 +3118,9 @@ const arb_node arb_horizontal_scrollbox_structure[] = {
 // Float Slider
 
 typedef struct float_slider_storage {
-    int          is_during_drag;
-    int          last_drag_pixel;  // Raw cursor pixel (x or y, per axis) at last processed frame of the drag
-    arb_box_data current_style;
+    int                 is_during_drag;
+    int                 last_drag_pixel;    // Raw cursor pixel (x or y, per axis) at last processed frame of the drag
+    const arb_box_data* current_style;      // Style box drawn, read by box node through indirection
 } float_slider_storage;
 
 #define FLOAT_SLIDER_SCROLL_SPEED 0.6f  // fraction of (max-min) per second, per unit scroll_delta
@@ -3201,7 +3153,7 @@ static void float_slider_cursor_func(const arb_node_update_func_arguments* args)
 
     if (!c_left_down) {
         str->is_during_drag = 0;
-        str->current_style  = args->hovered ? *stl->hovered_style : *stl->default_style;
+        str->current_style  = args->hovered ? stl->hovered_style : stl->default_style;
         return;
     }
 
@@ -3209,12 +3161,12 @@ static void float_slider_cursor_func(const arb_node_update_func_arguments* args)
         if (!(c_left_down && !p_left_down) || !args->hovered) return;
         str->is_during_drag  = 1;
         str->last_drag_pixel = pixel_pos;
-        str->current_style   = *stl->pressed_style;
+        str->current_style   = stl->pressed_style;
         args->mutable->cursor.left_down = 0;
         return;
     }
 
-    str->current_style = *stl->pressed_style;
+    str->current_style = stl->pressed_style;
 
     if (dat->target && tar->max > tar->min) {
         int axis_extent = stl->is_vertical ? args->node_state->given_height : args->node_state->given_width;
@@ -3268,7 +3220,7 @@ static const arb_node float_slider_fill[] = {
     // Fill box taking all dim
     ARB_NODE(
         arb_box_type,
-        arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_storaged_data,
+        arb_flag_ignore_max_width | arb_flag_ignore_max_height | arb_flag_storaged_data | arb_flag_indirected_data,
         offsetof(float_slider_storage, current_style)
     ),
     ARB_LAST
@@ -3369,7 +3321,6 @@ typedef struct text_editor_storage {
     int                     is_dragging;        // Press continues as selection drag
     int                     click_count;        // Clicks in current multi-click: 1 caret, 2 word, 3+ line
     text_editor_edit        last_edit;          // Kind of last edit, for undo merging
-    int                     is_merging;         // Current edit merges into previous undo step
     float                   click_timer;        // Seconds since last click
     float                   blink_timer;        // Seconds into blink period
     int                     click_x, click_y;   // Last click cursor pixels
@@ -3483,13 +3434,13 @@ static void text_editor_undo_push(
 // Replaces [at, at + rm) with s[0, n), pushing undo; Returns inserted bytes
 // Insert is truncated at utf8 boundary if buffer can not hold it
 static size_t text_editor_replace(
-    const text_editor_storage*  stor,
     arb_text_editor_target*     tar,
     size_t*                     len,
     size_t                      at,
     size_t                      rm,
     const char*                 s,
-    size_t                      n
+    size_t                      n,
+    int                         is_merging
 ) {
     // Truncate to room left
     size_t kept = *len - rm;
@@ -3499,29 +3450,30 @@ static size_t text_editor_replace(
     }
     if (!rm && !n) return 0;
 
-    text_editor_undo_push(tar, at, tar->text + at, rm, s, n, stor->is_merging);
+    text_editor_undo_push(tar, at, tar->text + at, rm, s, n, is_merging);
     text_editor_target_replace(tar, len, at, rm, s, n);
     return n;
 }
 
-// Replaces selection with s[0, n), caret after it
+// Replaces selection with s[0, n), caret after it; Merging edit joins previous undo step
 static void text_editor_insert(
-    const text_editor_storage*  stor,
     arb_text_editor_target*     tar,
     size_t*                     len,
     const char*                 s,
-    size_t                      n
+    size_t                      n,
+    int                         is_merging
 ) {
     size_t begin    = text_range_min(tar->selection);
     size_t end      = text_range_max(tar->selection);
-    size_t inserted = text_editor_replace(stor, tar, len, begin, end - begin, s, n);
+    size_t inserted = text_editor_replace(tar, len, begin, end - begin, s, n, is_merging);
     tar->selection  = (arb_text_range){.anchor = begin + inserted, .head = begin + inserted, .goal_x = -1};
 }
 
-// Starts edit of kind; Same kind as last edit merges into its undo step
-static void text_editor_begin_edit(text_editor_storage* stor, text_editor_edit kind) {
-    stor->is_merging = kind != text_editor_edit_none && kind == stor->last_edit;
-    stor->last_edit  = kind;
+// Starts edit of kind; Returns whether it merges into undo step of last edit, same kind
+static int text_editor_begin_edit(text_editor_storage* stor, text_editor_edit kind) {
+    int is_merging  = kind != text_editor_edit_none && kind == stor->last_edit;
+    stor->last_edit = kind;
+    return is_merging;
 }
 
 // Position after motion from pos; Uses laid caret stops (graphemes, visual lines) when layout is current, bytes otherwise
@@ -3623,8 +3575,7 @@ static void text_editor_erase(
 ) {
     arb_text_range* r = &tar->selection;
     if (r->anchor == r->head) r->head = text_editor_find_position(cache, stor, tar, *len, r->head, motion, dir);
-    text_editor_begin_edit(stor, text_editor_edit_erase);
-    text_editor_insert(stor, tar, len, "", 0);
+    text_editor_insert(tar, len, "", 0, text_editor_begin_edit(stor, text_editor_edit_erase));
 }
 
 // Copies s[0, n) without control bytes; '\n' '\t' are dropped if typed, kept if multiline, else turned to spaces
@@ -3660,8 +3611,7 @@ static void text_editor_paste(text_editor_storage* stor, arb_text_editor_target*
     char*  filtered = text_editor_filter(clip, clip_n, is_multiline, 0, &n);
     if (!filtered) return;
 
-    text_editor_begin_edit(stor, text_editor_edit_none);
-    text_editor_insert(stor, tar, len, filtered, n);
+    text_editor_insert(tar, len, filtered, n, text_editor_begin_edit(stor, text_editor_edit_none));
     free(filtered);
 }
 
@@ -3671,8 +3621,7 @@ static void text_editor_insert_typed(text_editor_storage* stor, arb_text_editor_
     char*  filtered = text_editor_filter(text, strlen(text), 0, 1, &n);
     if (filtered && n) {
         if (filtered[0] == ' ') stor->last_edit = text_editor_edit_none;
-        text_editor_begin_edit(stor, text_editor_edit_type);
-        text_editor_insert(stor, tar, len, filtered, n);
+        text_editor_insert(tar, len, filtered, n, text_editor_begin_edit(stor, text_editor_edit_type));
     }
     free(filtered);
 }
@@ -3774,8 +3723,7 @@ static void text_editor_handle_keys(
             case 'C': { text_editor_copy(tar); } continue;
             case 'X': {
                 text_editor_copy(tar);
-                text_editor_begin_edit(stor, text_editor_edit_none);
-                text_editor_insert(stor, tar, len, "", 0);
+                text_editor_insert(tar, len, "", 0, text_editor_begin_edit(stor, text_editor_edit_none));
             } continue;
             case 'V': { text_editor_paste(stor, tar, len, stl->multiline); } continue;
         }
@@ -3792,13 +3740,11 @@ static void text_editor_handle_keys(
             case arb_key_delete:    { text_editor_erase(cache, stor, tar, len, step, +1); } break;
             case arb_key_enter: {
                 if (!stl->multiline) break;
-                text_editor_begin_edit(stor, text_editor_edit_none);
-                text_editor_insert(stor, tar, len, "\n", 1);
+                text_editor_insert(tar, len, "\n", 1, text_editor_begin_edit(stor, text_editor_edit_none));
             } break;
             case arb_key_tab: {
                 if (!stl->multiline) break;
-                text_editor_begin_edit(stor, text_editor_edit_type);
-                text_editor_insert(stor, tar, len, "\t", 1);
+                text_editor_insert(tar, len, "\t", 1, text_editor_begin_edit(stor, text_editor_edit_type));
             } break;
             case arb_key_escape:    { tar->selection.anchor = tar->selection.head; } break;
         }
