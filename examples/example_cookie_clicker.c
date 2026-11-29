@@ -167,7 +167,7 @@ static const arb_node left_panel[] = {
     }),
         ARB_ELEM(
             ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ 
-                &st_title, "Cookie Bakery" 
+                .style = &st_title, .text = "Cookie Bakery" 
             }), 
             ARB_LAST
         ),
@@ -177,15 +177,15 @@ static const arb_node left_panel[] = {
             }),
                 ARB_ELEM(
                     ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){
-                        &(arb_text_style){ 
+                        .style = &(arb_text_style){ 
                             .size = 46, .font = "assets/roboto.ttf", .tint = COL_CREAM
-                        }, count_buf
+                        }, .text = count_buf
                     }), 
                     ARB_LAST
                 ),
-                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ &st_label, "cookies" }), ARB_LAST),
-                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ &st_label, cps_buf }),   ARB_LAST),
-                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ &st_label, click_buf }), ARB_LAST),
+                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ .style = &st_label, .text = "cookies" }), ARB_LAST),
+                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ .style = &st_label, .text = cps_buf }),   ARB_LAST),
+                ARB_ELEM(ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ .style = &st_label, .text = click_buf }), ARB_LAST),
             ARB_LAST
         ),
         ARB_ELEM(   // The cookie button
@@ -204,11 +204,11 @@ static const arb_node left_panel[] = {
         ),
         ARB_ELEM(
             ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){
-                &(arb_text_style){
+                .style = &(arb_text_style){
                     .size = 14, 
                     .font = "assets/roboto.ttf", 
                     .tint = COL_DIM 
-                }, "Click the cookie to bake!"}
+                }, .text = "Click the cookie to bake!"}
             ), 
             ARB_LAST
         ),
@@ -223,7 +223,7 @@ static const arb_node shop_panel[] = {
         .spacing = { .min = 10, .max = 10 }
     }),
         ARB_ELEM(
-            ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){&st_title, "Bakery Upgrades"}), 
+            ARB_NODE(arb_text_type, arb_flag_none, &(arb_text_data){ .style = &st_title, .text = "Bakery Upgrades" }), 
             ARB_LAST
         ),
         ARB_ELEM(
@@ -397,9 +397,9 @@ void init() {
         it->button     = (arb_button_data){
             .style = &item_button_style, .target = &it->target, .child = shop_label,
         };
-        it->name_text  = (arb_text_data){ &st_item_name, it->def->name };
-        it->cost_text  = (arb_text_data){ &st_cost_dim,  it->cost_buf };
-        it->owned_text = (arb_text_data){ &st_owned,     it->owned_buf };
+        it->name_text  = (arb_text_data){ .style = &st_item_name, .text = it->def->name };
+        it->cost_text  = (arb_text_data){ .style = &st_cost_dim,  .text = it->cost_buf };
+        it->owned_text = (arb_text_data){ .style = &st_owned,     .text = it->owned_buf };
         it->accent     = box_accent_off;
     }
 
