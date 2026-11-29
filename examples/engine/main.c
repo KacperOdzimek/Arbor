@@ -38,7 +38,7 @@ void term();
 //   5. Forward Declarations
 //   6. Engine API
 //   7. Rendering Itself
-//   8. Text Generation & Clipboard
+//   8. Text Generation, Clipboard & Undo
 //   9. Texture Slots
 //  10. Font System
 //  11. Image System
@@ -263,6 +263,10 @@ static void     key_callback(GLFWwindow* w, int key, int scancode, int action, i
 static void     push_key_event(uint32_t key, uint32_t mods, const char* text, size_t text_len);
 static uint32_t arb_mods_from_glfw(int glfw_mods);
 static uint32_t held_mods();
+
+// Undo stack
+static void     undo_step(int redo);
+static void     shutdown_undo();
 static void     apply_window_size_limits(const arb_requests* access);
 
 // Rendering itself / API
@@ -396,7 +400,13 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
             else if (key >= GLFW_KEY_SPACE && key <= GLFW_KEY_GRAVE_ACCENT) k = (uint32_t)key;
         }
     }
-    if (k) push_key_event(k, arb_mods_from_glfw(mods), NULL, 0);
+    uint32_t m = arb_mods_from_glfw(mods);
+
+    // Undo/redo belong to the application, not to the focused widget
+    if ((m & arb_key_mod_shortcut) && k == 'Z') { undo_step(m & arb_key_mod_shift ? 1 : 0); return; }
+    if ((m & arb_key_mod_shortcut) && k == 'Y') { undo_step(1); return; }
+
+    if (k) push_key_event(k, m, NULL, 0);
 }
 
 static void create_window_load_opengl() {
@@ -557,6 +567,7 @@ static void term_main() {
         shader_program = 0;
     }
 
+    shutdown_undo();
     shutdown_buffers();
     shutdown_glyph_allocator();
     shutdown_fonts();
@@ -824,7 +835,7 @@ static void draw_frame(arb_requests access, int width, int height) {
 }
 
 // ===========================
-// 8. Text Generation & Clipboard
+// 8. Text Generation, Clipboard & Undo
 
 void arb_injection_text_layout(
     const arb_text_data*    text_data,
@@ -943,6 +954,63 @@ void arb_injection_clipboard_set(const char* utf8, size_t length) {
 const char* arb_injection_clipboard_get(void) {
     const char* text = glfwGetClipboardString(window);
     return text && text[0] ? text : NULL;
+}
+
+// Undo stack - client side of arb_injection_undo_push
+// Entries keep payloads in one growing pool; an entry with merge set belongs to the step before it
+// Your application pushes its own operations through the same function (own apply, own source)
+
+typedef struct undo_entry { arb_undo_func apply; size_t offset, bytes; const void* source; int merge; } undo_entry;
+static undo_entry* g_undo_entries;
+static size_t      g_undo_entries_capacity;
+static size_t      g_undo_top, g_undo_count;   // Applied entries; all entries (redo above top)
+static char*       g_undo_pool;
+static size_t      g_undo_pool_capacity;
+
+void arb_injection_undo_push(arb_undo_func apply, const void* data, size_t bytes, const void* source, int merge) {
+    size_t offset = g_undo_top ? g_undo_entries[g_undo_top - 1].offset + g_undo_entries[g_undo_top - 1].bytes : 0;
+
+    if (g_undo_top >= g_undo_entries_capacity) {
+        size_t cap = g_undo_entries_capacity ? g_undo_entries_capacity * 2 : 256;
+        undo_entry* grown = (undo_entry*)realloc(g_undo_entries, cap * sizeof(undo_entry));
+        if (!grown) return;
+        g_undo_entries = grown; g_undo_entries_capacity = cap;
+    }
+    if (offset + bytes > g_undo_pool_capacity) {
+        size_t cap = g_undo_pool_capacity ? g_undo_pool_capacity : 4096;
+        while (cap < offset + bytes) cap *= 2;
+        char* grown = (char*)realloc(g_undo_pool, cap);
+        if (!grown) return;
+        g_undo_pool = grown; g_undo_pool_capacity = cap;
+    }
+
+    memcpy(g_undo_pool + offset, data, bytes);
+    merge = merge && g_undo_top > 0 && g_undo_entries[g_undo_top - 1].source == source;   // Never glue onto another source
+    g_undo_entries[g_undo_top] = (undo_entry){ apply, offset, bytes, source, merge };
+    g_undo_count = ++g_undo_top;   // New operation drops redo
+}
+
+// Undo: newest entry first, whole step; Redo: oldest first, whole step
+static void undo_step(int redo) {
+    if (!redo) {
+        while (g_undo_top) {
+            undo_entry* e = &g_undo_entries[--g_undo_top];
+            e->apply(e->bytes, g_undo_pool + e->offset, 1);
+            if (!e->merge) break;
+        }
+        return;
+    }
+    if (g_undo_top == g_undo_count) return;
+    do {
+        undo_entry* e = &g_undo_entries[g_undo_top++];
+        e->apply(e->bytes, g_undo_pool + e->offset, 0);
+    } while (g_undo_top < g_undo_count && g_undo_entries[g_undo_top].merge);
+}
+
+static void shutdown_undo() {
+    free(g_undo_entries); g_undo_entries = NULL; g_undo_entries_capacity = 0;
+    free(g_undo_pool);    g_undo_pool    = NULL; g_undo_pool_capacity    = 0;
+    g_undo_top = g_undo_count = 0;
 }
 
 // ===========================

@@ -49,11 +49,8 @@ static const arb_float_slider_style slider_style = {
 
 // Logic
 
-#define BUF_BYTES 1024 * 10
+#define BUF_BYTES 1024
 char BUF[BUF_BYTES] = "";
-
-#define HISTORY_BYTES 16384
-char HISTORY[HISTORY_BYTES];
 
 float font_size = 18;
 
@@ -70,9 +67,7 @@ static arb_text_style text_style = {
 static arb_text_editor_target editor_target = {
     .text             = BUF,
     .capacity         = BUF_BYTES,
-    .growable         = 0,
-    .history          = HISTORY,
-    .history_capacity = HISTORY_BYTES
+    .growable         = 0
 };
 
 void frame() {

@@ -54,6 +54,24 @@ void arb_injection_text_layout(
 void        arb_injection_clipboard_set(const char* utf8, size_t length);
 const char* arb_injection_clipboard_get(void);
 
+// Undo - client owned stack; Arbor components push undoable operations, client calls them back
+// Step = op with merge == 0 followed by ops with merge == 1
+// Undo: apply ops newest first until one with merge == 0 is applied; Redo: oldest first, whole step
+
+// Reverts (undo = 1) or reapplies (undo = 0) operation; data is client copy of pushed data, bytes its size
+typedef void(arb_undo_func_signature)(size_t bytes, const void* data, char undo);
+typedef arb_undo_func_signature* arb_undo_func;
+
+// Pushes operation onto client stack; 
+// Operations reference their sources, keep them alive while stored
+void arb_injection_undo_push(
+    arb_undo_func   apply,      // Call with copied data to undo or redo
+    const void*     data,       // Payload, valid only during push; Plain bytes - copy to memory of any alignment
+    size_t          bytes,      // Payload size
+    const void*     source,     // Changed object identity (editor target, slider value); Never dereference
+    int             merge       // Same step as previous op - honor only if stack top has same source
+);
+
 // ===========================
 // Forwards
 
@@ -638,7 +656,8 @@ typedef struct arb_text_view_data {
 // Mouse:    click, drag, shift+click extend, double click word, triple click line
 // Keys:     arrows (word mod: words, shortcut: line ends), home/end (shortcut: text ends), shift extends,
 //           backspace/delete (word mod: words, shortcut: to line end), enter/tab if multiline,
-//           shortcut + A/C/X/V/Z/Y, shortcut+shift+Z redo, escape - drop selection
+//           shortcut + A/C/X/V, escape - drop selection
+// Undo:     every edit is pushed through arb_injection_undo_push, source = target; Undo/redo keys are handled by client
 extern const arb_node arb_text_editor_structure[];
 typedef struct arb_text_editor_style {
     const arb_text_style*       text;               // Text style; Must not be NULL
@@ -651,9 +670,8 @@ typedef struct arb_text_editor_target {
     char*                       text;               // Edited 0-terminated text; If growable may start NULL
     size_t                      capacity;           // Text allocation bytes, including terminator
     int                         growable;           // If true text is malloc'ated and arbor reallocs it, else capacity is a limit
-    char*                       history;            // Undo buffer; Null-able, NULL disables undo
-    size_t                      history_capacity;   // Undo buffer bytes; Oldest edits are dropped when full
-    arb_invalidation_flag       invalid;            // Consumable; Set to arb_invalidation_flag_text after changing text in place (also clears undo)
+    arb_text_range              selection;          // Selection; Kept by editor, placed by undo/redo, may be set by client
+    arb_invalidation_flag       invalid;            // Consumable; Set to arb_invalidation_flag_text after changing text in place
 } arb_text_editor_target;
 typedef struct arb_text_editor_data {
     const arb_text_editor_style* style;             // Style pointer; Must not be NULL
@@ -3273,21 +3291,15 @@ const arb_node arb_text_view_structure[] = {
 // One selection, linear buffer - edits are memmove
 
 typedef struct text_editor_storage {
-    int                     focused, dragging, clicks, last_edit;
+    int                     focused, dragging, clicks;
+    int                     last_edit, merging;         // Edit kind run, undo merge of current edit
     float                   click_timer, blink_timer;
     int                     click_x, click_y;
-    size_t                  group;                      // Undo group counter
-    size_t                  history_top, history_end;   // Undo stack bytes, redo end
-    arb_text_range          range;
+    arb_text_editor_target* target;                     // Target of this update
     arb_text_selection      selection;
     arb_text_data           text_data;
     arb_invalidation_data   invalidation;
 } text_editor_storage;
-
-// Undo record, followed by removed bytes, inserted bytes, size_t record size
-typedef struct history_record {
-    size_t at, removed, inserted, group;
-} history_record;
 
 enum { move_char, move_word, move_line_edge, move_vertical, move_doc };
 enum { edit_none, edit_type, edit_erase };
@@ -3308,92 +3320,100 @@ static size_t utf8_snap(const char* text, size_t len, size_t pos) {
     return pos;
 }
 
-// Records edit for undo; Drops redo, drops oldest records when full
-static void history_push(text_editor_storage* st, arb_text_editor_target* t, size_t at, const char* rm, size_t rm_n, const char* ins, size_t ins_n) {
-    if (!t->history) return;
-    size_t total = sizeof(history_record) + rm_n + ins_n + sizeof(size_t);
-    st->history_end = st->history_top;
-    if (total > t->history_capacity) { st->history_top = st->history_end = 0; return; }
-    while (st->history_top + total > t->history_capacity) {
-        history_record h; memcpy(&h, t->history, sizeof h);
-        size_t first = sizeof h + h.removed + h.inserted + sizeof(size_t);
-        memmove(t->history, t->history + first, st->history_top - first);
-        st->history_top -= first;
-    }
-
-    char* p = t->history + st->history_top;
-    history_record h = {at, rm_n, ins_n, st->group};
-    memcpy(p, &h, sizeof h);        p += sizeof h;
-    memcpy(p, rm, rm_n);            p += rm_n;
-    memcpy(p, ins, ins_n);          p += ins_n;
-    memcpy(p, &total, sizeof total);
-    st->history_top = st->history_end = st->history_top + total;
+// Ensures room for need bytes (terminator included); Grows growable targets
+static int target_reserve(arb_text_editor_target* t, size_t need) {
+    if (need <= t->capacity) return 1;
+    if (!t->growable) return 0;
+    size_t cap = t->capacity > 16 ? t->capacity : 16;
+    while (cap < need) cap *= 2;
+    char* grown = realloc(t->text, cap);
+    if (!grown) return 0;
+    t->text = grown; t->capacity = cap;
+    return 1;
 }
 
-// Replaces [at, at + rm) with s[0, n); Returns inserted bytes, truncated at utf8 boundary if buffer can not hold it
-static size_t editor_replace(text_editor_storage* st, arb_text_editor_target* t, size_t* len, size_t at, size_t rm, const char* s, size_t n, int record) {
+// Replaces [at, at + rm) with s[0, n); Room must be reserved
+static void target_replace(arb_text_editor_target* t, size_t* len, size_t at, size_t rm, const char* s, size_t n) {
+    memmove(t->text + at + n, t->text + at + rm, *len - at - rm + 1);
+    memcpy(t->text + at, s, n);
+    *len = *len - rm + n;
+    t->invalid |= arb_invalidation_flag_text;
+}
+
+// Undo payload of a text edit, followed by removed bytes, then inserted bytes
+typedef struct text_undo_op {
+    arb_text_editor_target* target;
+    size_t                  at, removed, inserted;
+} text_undo_op;
+
+// Undo: inserted bytes back to removed; Redo: removed to inserted; Skipped if text no longer matches
+static void text_undo_apply(size_t bytes, const void* data, char undo) {
+    text_undo_op op;
+    if (bytes < sizeof op) return;
+    memcpy(&op, data, sizeof op);
+    if (bytes != sizeof op + op.removed + op.inserted) return;
+    const char* removed  = (const char*)data + sizeof op;
+    const char* inserted = removed + op.removed;
+    arb_text_editor_target* t = op.target;
+    if (!t || !t->text) return;
+
+    const char* now  = undo ? inserted    : removed;
+    const char* then = undo ? removed     : inserted;
+    size_t      now_n  = undo ? op.inserted : op.removed;
+    size_t      then_n = undo ? op.removed  : op.inserted;
+
+    size_t len = strlen(t->text);
+    if (op.at + now_n > len || memcmp(t->text + op.at, now, now_n)) return;    // Text diverged
+    if (!target_reserve(t, len - now_n + then_n + 1)) return;                  // No room, keep text intact
+    target_replace(t, &len, op.at, now_n, then, then_n);
+    t->selection = (arb_text_range){undo ? op.at : op.at + then_n, op.at + then_n, -1};
+}
+
+static void text_undo_push(const text_editor_storage* st, arb_text_editor_target* t, size_t at, const char* rm, size_t rm_n, const char* ins, size_t ins_n) {
+    size_t bytes = sizeof(text_undo_op) + rm_n + ins_n;
+    char*  data  = malloc(bytes);
+    if (!data) return;
+    text_undo_op op = {t, at, rm_n, ins_n};
+    memcpy(data, &op, sizeof op);
+    memcpy(data + sizeof op, rm, rm_n);
+    memcpy(data + sizeof op + rm_n, ins, ins_n);
+    arb_injection_undo_push(text_undo_apply, data, bytes, t, st->merging);
+    free(data);
+}
+
+// Replaces [at, at + rm) with s[0, n), pushing undo; Returns inserted bytes, truncated at utf8 boundary if buffer can not hold it
+static size_t editor_replace(text_editor_storage* st, arb_text_editor_target* t, size_t* len, size_t at, size_t rm, const char* s, size_t n) {
     size_t kept = *len - rm;
-    if (kept + n + 1 > t->capacity) {
-        size_t cap = t->capacity > 16 ? t->capacity : 16;
-        while (cap < kept + n + 1) cap *= 2;
-        char* grown = t->growable ? realloc(t->text, cap) : NULL;
-        if (grown) { t->text = grown; t->capacity = cap; }
-        else {
-            n = t->capacity > kept + 1 ? t->capacity - kept - 1 : 0;
-            while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
-        }
+    if (!target_reserve(t, kept + n + 1)) {
+        n = t->capacity > kept + 1 ? t->capacity - kept - 1 : 0;
+        while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
     }
     if (!rm && !n) return 0;
 
-    if (record) history_push(st, t, at, t->text + at, rm, s, n);
-    memmove(t->text + at + n, t->text + at + rm, *len - at - rm + 1);
-    memcpy(t->text + at, s, n);
-    *len = kept + n;
-    t->invalid |= arb_invalidation_flag_text;
+    text_undo_push(st, t, at, t->text + at, rm, s, n);
+    target_replace(t, len, at, rm, s, n);
     return n;
 }
 
 // Replaces selection with s, caret after it
 static void editor_insert(text_editor_storage* st, arb_text_editor_target* t, size_t* len, const char* s, size_t n) {
-    size_t b = range_min(st->range), e = range_max(st->range);
-    size_t done = editor_replace(st, t, len, b, e - b, s, n, 1);
-    st->range = (arb_text_range){b + done, b + done, -1};
+    size_t b = range_min(t->selection), e = range_max(t->selection);
+    size_t done = editor_replace(st, t, len, b, e - b, s, n);
+    t->selection = (arb_text_range){b + done, b + done, -1};
 }
 
-// Undoes or redoes one group; Selects restored text on undo
-static void history_step(text_editor_storage* st, arb_text_editor_target* t, size_t* len, int redo) {
-    size_t group = 0; int stepped = 0;
-    while (t->history && (redo ? st->history_top < st->history_end : st->history_top > 0)) {
-        history_record h; size_t total; const char* rec;
-        if (redo) rec = t->history + st->history_top;
-        else { memcpy(&total, t->history + st->history_top - sizeof total, sizeof total); rec = t->history + st->history_top - total; }
-        memcpy(&h, rec, sizeof h);
-        total = sizeof h + h.removed + h.inserted + sizeof total;
-        if (stepped && h.group != group) break;
-        group = h.group;
-
-        const char* removed = rec + sizeof h, *inserted = removed + h.removed;
-        size_t rm = redo ? h.removed : h.inserted, n = redo ? h.inserted : h.removed;
-        if (h.at + rm > *len || editor_replace(st, t, len, h.at, rm, redo ? inserted : removed, n, 0) != n) {
-            st->history_top = st->history_end = 0; break; // Text diverged from history
-        }
-        if (redo) st->history_top += total; else st->history_top -= total;
-        st->range = (arb_text_range){redo ? h.at + n : h.at, h.at + n, -1};
-        stepped = 1;
-    }
-    st->last_edit = edit_none;
-}
-
+// Edits of same kind in a row (typing, erasing) merge into one undo step
 static void editor_begin_edit(text_editor_storage* st, int kind) {
-    if (kind == edit_none || kind != st->last_edit) st->group++;
+    st->merging   = kind != edit_none && kind == st->last_edit;
     st->last_edit = kind;
 }
 
-// Moves position; Uses laid caret stops (graphemes, visual lines) when text was rendered, bytes otherwise
+// Moves position; Uses laid caret stops (graphemes, visual lines) when layout is current, bytes otherwise
 static size_t editor_move(const arb_cache* cache, const text_editor_storage* st, const char* text, size_t len, size_t pos, int motion, int dir, int* goal_x) {
     const arb_text_selection* sel = &st->selection;
     int x, y, h; size_t p;
     arb_text_caret(cache, sel, pos, 0, &x, &y, &h);
+    if (st->target->invalid & invalidation_flag_bit_text) h = 0;  // Text changed since last layout - stops are stale, use bytes
     switch (motion) {
     case move_char:
         p = h ? arb_text_caret(cache, sel, pos, dir, NULL, NULL, NULL) : pos;
@@ -3433,7 +3453,7 @@ static size_t editor_move(const arb_cache* cache, const text_editor_storage* st,
 
 // Moves caret; Without extend, horizontal char move collapses selection to its side
 static void editor_motion(const arb_cache* cache, text_editor_storage* st, const char* text, size_t len, int motion, int dir, int extend) {
-    arb_text_range* r = &st->range;
+    arb_text_range* r = &st->target->selection;
     size_t pos = !extend && motion == move_char && r->anchor != r->head
         ? (dir < 0 ? range_min(*r) : range_max(*r))
         : editor_move(cache, st, text, len, r->head, motion, dir, &r->goal_x);
@@ -3445,7 +3465,7 @@ static void editor_motion(const arb_cache* cache, text_editor_storage* st, const
 
 // Erases selection, or by motion when there is none
 static void editor_erase(const arb_cache* cache, text_editor_storage* st, arb_text_editor_target* t, size_t* len, int motion, int dir) {
-    if (st->range.anchor == st->range.head) st->range.head = editor_move(cache, st, t->text, *len, st->range.head, motion, dir, &st->range.goal_x);
+    if (st->target->selection.anchor == st->target->selection.head) st->target->selection.head = editor_move(cache, st, t->text, *len, st->target->selection.head, motion, dir, &st->target->selection.goal_x);
     editor_begin_edit(st, edit_erase);
     editor_insert(st, t, len, "", 0);
 }
@@ -3465,7 +3485,7 @@ static char* editor_filter(const char* s, int multiline, int typed, size_t* out_
 }
 
 static void editor_copy(const text_editor_storage* st, const char* text) {
-    size_t b = range_min(st->range), e = range_max(st->range);
+    size_t b = range_min(st->target->selection), e = range_max(st->target->selection);
     if (b != e) arb_injection_clipboard_set(text + b, e - b);
 }
 
@@ -3501,8 +3521,8 @@ static void editor_mouse(text_editor_storage* st, const arb_node_update_func_arg
 
     size_t hit = utf8_snap(text, len, arb_text_hit(args->cache, &st->selection, crr.position_x, crr.position_y));
     if (dragged || (args->original->typewriter.mods & arb_key_mod_shift)) {
-        st->range.head   = hit;
-        st->range.goal_x = -1;
+        st->target->selection.head   = hit;
+        st->target->selection.goal_x = -1;
         st->dragging     = 1;
         return;
     }
@@ -3529,7 +3549,7 @@ static void editor_mouse(text_editor_storage* st, const arb_node_update_func_arg
         }
         else { a = 0; b = len; }
     }
-    st->range    = (arb_text_range){a, b, -1};
+    st->target->selection    = (arb_text_range){a, b, -1};
     st->dragging = st->clicks == 1;
 }
 
@@ -3545,12 +3565,10 @@ static void editor_keys(text_editor_storage* st, const arb_node_update_func_argu
         if (!e->key) { if (e->text) editor_type(st, tar, len, e->text); continue; }
 
         if (cmd) switch (e->key) {
-            case 'A': st->range = (arb_text_range){0, *len, -1}; st->last_edit = edit_none; continue;
+            case 'A': st->target->selection = (arb_text_range){0, *len, -1}; st->last_edit = edit_none; continue;
             case 'C': editor_copy(st, tar->text); continue;
             case 'X': editor_copy(st, tar->text); editor_begin_edit(st, edit_none); editor_insert(st, tar, len, "", 0); continue;
             case 'V': editor_paste(st, tar, len, stl->multiline); continue;
-            case 'Z': history_step(st, tar, len, extend); continue;
-            case 'Y': history_step(st, tar, len, 1); continue;
         }
 
         switch (e->key) {
@@ -3564,7 +3582,7 @@ static void editor_keys(text_editor_storage* st, const arb_node_update_func_argu
             case arb_key_delete:    editor_erase(args->cache, st, tar, len, step, +1); break;
             case arb_key_enter:     if (stl->multiline) { editor_begin_edit(st, edit_none); editor_insert(st, tar, len, "\n", 1); } break;
             case arb_key_tab:       if (stl->multiline) { editor_begin_edit(st, edit_type); editor_insert(st, tar, len, "\t", 1); } break;
-            case arb_key_escape:    st->range.anchor = st->range.head; break;
+            case arb_key_escape:    st->target->selection.anchor = st->target->selection.head; break;
         }
     }
     args->mutable->typewriter.events_count = 0; // Focused editor consumes keyboard
@@ -3578,18 +3596,17 @@ static void text_editor_update(const arb_node_update_func_arguments* args) {
     const arb_text_editor_style* stl = dat->style;
     arb_text_editor_target*      tar = dat->target;
     if (!tar->text && tar->growable && (tar->text = calloc(1, 16))) tar->capacity = 16;
-
-    // Text changed outside - history no longer matches
-    if ((tar->invalid & invalidation_flag_bit_text) || st->text_data.text != tar->text) st->history_top = st->history_end = 0;
+    st->target = tar;
 
     // Focus on fresh press reaching this editor, lose it on any other press
     arb_cursor_state crr = args->mutable->cursor, org = args->original->cursor, prv = args->previous->cursor;
     if (org.left_down && !prv.left_down) st->focused = crr.left_down && args->hovered;
+    if (!st->focused) st->last_edit = edit_none;   // Typing after refocus starts a new undo step
 
     if (st->focused && tar->text) {
         size_t len = strlen(tar->text);
-        st->range.anchor = utf8_snap(tar->text, len, st->range.anchor);
-        st->range.head   = utf8_snap(tar->text, len, st->range.head);
+        st->target->selection.anchor = utf8_snap(tar->text, len, st->target->selection.anchor);
+        st->target->selection.head   = utf8_snap(tar->text, len, st->target->selection.head);
         st->click_timer += args->delta_time;
         st->blink_timer += args->delta_time; while (st->blink_timer >= 1.0f) st->blink_timer -= 1.0f;
 
@@ -3601,7 +3618,7 @@ static void text_editor_update(const arb_node_update_func_arguments* args) {
     // Fill storage for children: selection, text, gate
     if (st->text_data.text != tar->text || st->text_data.style != stl->text) tar->invalid |= arb_invalidation_flag_text;
     st->selection = (arb_text_selection){
-        .ranges      = &st->range,
+        .ranges      = &tar->selection,
         .count       = 1,
         .highlight   = st->focused ? stl->highlight : NULL,
         .caret       = st->focused && st->blink_timer < 0.5f ? stl->caret : NULL,
