@@ -101,20 +101,12 @@ static const arb_node typing_box[] = {
     ARB_IDIR(arb_text_editor_structure)
 };
 
-static const arb_node hori_scroll[] = {
+static const arb_node scroll[] = {
     ARB_INST(&(arb_scrollbox_data){
-        .style = &scrollbox_style,
-        .child = typing_box
-    }),
-    ARB_IDIR(arb_horizontal_scrollbox_structure)
-};
-
-static const arb_node vert_scroll[] = {
-    ARB_INST(&(arb_scrollbox_data){
-        .child = hori_scroll,
+        .child = typing_box,
         .style = &scrollbox_style
     }),
-    ARB_IDIR(arb_vertical_scrollbox_structure)
+    ARB_IDIR(arb_biaxial_scrollbox_structure)
 };
 
 static const arb_node menu_row[] = {
@@ -138,6 +130,6 @@ arb_node main_structure[] = {
         .spacing = {16, 16, 0}
     }),
     ARB_IDIR(menu_row),
-    ARB_IDIR(vert_scroll),
+    ARB_IDIR(scroll),
     ARB_LAST
 };

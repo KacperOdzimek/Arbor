@@ -178,7 +178,8 @@ static inline arb_color arb_hex(const char *hex) {
 typedef struct arb_cursor_state {
     int                     left_down,  right_down;
     int                     position_x, position_y;
-    float                   scroll_delta;
+    float                   scroll_delta;               // Vertical wheel; Positive scrolls toward content start (up)
+    float                   scroll_delta_horizontal;    // Horizontal wheel or tilt; Positive scrolls toward content start (left)
 } arb_cursor_state;
 
 // Keys - printable keys are their uppercase ASCII ('A', '1'), specials below
@@ -608,8 +609,11 @@ typedef struct arb_button_data {
 // This scrollbox will attempt filling entire given space (flex = 1, max = inf)
 extern const arb_node arb_vertical_scrollbox_structure[];
 // Instance this with arb_scrollbox_data for horizontal scrollbox structure
-// This scrollbox will attempt filling entire given space (flex = 1, max = inf)
+// This scrollbox will attempt filling entire given space (flex = 1, max = inf); Both wheels scroll it
 extern const arb_node arb_horizontal_scrollbox_structure[];
+// Instance this with arb_scrollbox_data for scrollbox scrolling both axes, handles right and bottom
+// This scrollbox will attempt filling entire given space (flex = 1, max = inf); Horizontal wheel scrolls x
+extern const arb_node arb_biaxial_scrollbox_structure[];
 typedef struct arb_scrollbox_style {
     const arb_box_data*             default_style;      // Scrollbox handle style when not touched
     const arb_box_data*             hovered_style;      // Scrollbox handle style when hovered
@@ -2720,189 +2724,202 @@ const arb_node arb_button_structure[] = {
 
 // ===========================
 // Scrollbox Common
+// Axis pixels grow toward content end - right on x, down on y
+// Unscrollable axis has content == display, so all scrollboxes share storage and types
 
-typedef struct scrollbox_storage {
-    int                 position;               // Scroll position; Clamped into content offset by *_scrollbox_offset
+#define SCROLLBOX_SPEED_VERTICAL    2500.0f     // Pixels per second per unit of wheel delta
+#define SCROLLBOX_SPEED_HORIZONTAL  3500.0f     // Pixels per second per unit of wheel delta
+
+typedef struct scrollbox_axis {
+    int                 position;               // Scrolled pixels from content start; Clamped by scrollbox_axis_clamp
     int                 is_during_drag;         // Handle drag in progress
     int                 handle_drag;            // Cursor pixel at last drag frame
     int                 display_pixels;         // Scroller given length, probed at position pass
     int                 content_pixels;         // Content given length, probed at position pass
     const arb_box_data* current_handle_style;   // Handle style box drawn, read by box node through indirection
+} scrollbox_axis;
+
+typedef struct scrollbox_storage {
+    scrollbox_axis      x, y;                   // Horizontal, vertical axis
 } scrollbox_storage;
 
-// ===========================
-// Vertical Scrollbox
+// Clamps position into scrollable range; Returns scrollable pixels
+static int scrollbox_axis_clamp(scrollbox_axis* a) {
+    int range = a->content_pixels > a->display_pixels ? a->content_pixels - a->display_pixels : 0;
+    if (a->position > range) a->position = range;
+    if (a->position < 0)     a->position = 0;
+    return range;
+}
 
-static const float scroll_speed_vertical = 2500;
+// Wheel scrolls y, horizontal wheel scrolls x
+static void scrollbox_scroll_update(const arb_node_update_func_arguments* args) {
+    scrollbox_storage*      stor = args->storage_data;
+    const arb_cursor_state* c    = &args->mutable->cursor;
+    if (!stor || !args->raw_hovered) return;
 
-static void vertical_scrollbox_scroll_cursor_func(const arb_node_update_func_arguments* args) {
+    stor->x.position -= (int)(c->scroll_delta_horizontal * args->delta_time * SCROLLBOX_SPEED_HORIZONTAL);
+    stor->y.position -= (int)(c->scroll_delta            * args->delta_time * SCROLLBOX_SPEED_VERTICAL);
+}
+
+// Horizontal scrollbox has no y to scroll - both wheels scroll x
+static void horizontal_scrollbox_scroll_update(const arb_node_update_func_arguments* args) {
+    scrollbox_storage*      stor = args->storage_data;
+    const arb_cursor_state* c    = &args->mutable->cursor;
+    if (!stor || !args->raw_hovered) return;
+
+    stor->x.position -= (int)((c->scroll_delta + c->scroll_delta_horizontal) * args->delta_time * SCROLLBOX_SPEED_HORIZONTAL);
+}
+
+// Probes display and content lengths; Child is not positioned, its offset is dynamic
+static void scrollbox_scroller_position(const arb_node_layout_func_arguments* args) {
     scrollbox_storage* stor = args->storage_data;
-    if (args->raw_hovered) {
-        float pixel_change = args->mutable->cursor.scroll_delta * args->delta_time * scroll_speed_vertical;
-        stor->position -= pixel_change;
-    }
-}
-
-// Content offset from scroll position, clamping position into content range; Idempotent, called by both transforms
-static int vertical_scrollbox_offset(scrollbox_storage* stor) {
-    int offset_to_align = -stor->content_pixels / 2;  // start offseting from align - hardcoded top
-    int total_offset    = offset_to_align + stor->position;
-
-    // No scrolling needed
-    if (stor->content_pixels <= stor->display_pixels) {
-        total_offset  = (stor->content_pixels - stor->display_pixels) / 2;
-        stor->position = 0;
-    } 
-    // Clamp
-    else {
-        int max_offset = (stor->content_pixels - stor->display_pixels) / 2;
-        if (total_offset >  max_offset) {
-            total_offset = max_offset;
-            stor->position = max_offset - offset_to_align;
-        }
-        if (total_offset < -max_offset) {
-            total_offset = -max_offset;
-            stor->position = -max_offset - offset_to_align;
-        }
-    }
-    return total_offset;
-}
-
-static void vertical_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
-    scrollbox_storage* stor = args->storage_data;
-    *args->transform = arb_mat3x2_offset(*args->transform, 0, 2 * (float)vertical_scrollbox_offset(stor) / args->resolution_y);
-}
-
-static void vertical_scrollbox_position(const arb_node_layout_func_arguments* args) {
-    // Do not position child, as it's transform is dynamic not static
-    // Ensure static offset is 0
     arb_overlay_position_func(args);
+    if (!stor) return;
 
-    // Probe height
-    scrollbox_storage* stor = args->storage_data;
-    stor->display_pixels = args->node_state->given_height;
-    stor->content_pixels = args->children_count ? args->children_states[0]->given_height : 0;
+    const arb_node_layout_state* child = args->children_count ? args->children_states[0] : NULL;
+    stor->x.display_pixels = args->node_state->given_width;
+    stor->y.display_pixels = args->node_state->given_height;
+    stor->x.content_pixels = child ? child->given_width  : 0;
+    stor->y.content_pixels = child ? child->given_height : 0;
 }
 
-// Special type to offset content and probe height given and measured
-static const arb_type vertical_scrollbox_scroller_type = {
+// Offsets content center from display center; Position 0 aligns content start with display start
+static void scrollbox_scroller_transform(const arb_node_transform_func_arguments* args) {
+    scrollbox_storage* stor = args->storage_data;
+    if (!stor) return;
+
+    int x = scrollbox_axis_clamp(&stor->x) / 2 - stor->x.position;
+    int y = scrollbox_axis_clamp(&stor->y) / 2 - stor->y.position;
+    *args->transform = arb_mat3x2_offset(*args->transform, 2.0f * x / args->resolution_x, -2.0f * y / args->resolution_y);
+}
+
+// Special type to offset content and probe lengths
+static const arb_type scrollbox_scroller_type = {
     ARB_TYPE_OVERLAY_INIT,
-    .position   = vertical_scrollbox_position,
-    .transform  = vertical_scrollbox_transform_func
+    .position   = scrollbox_scroller_position,
+    .transform  = scrollbox_scroller_transform
 };
 
-static void vertical_scrollbox_handle_transform_func(const arb_node_transform_func_arguments* args) {
+// Handle covers visible fraction of its track and travels it as position travels content; Hidden without content
+static void scrollbox_handle_transform(const arb_node_transform_func_arguments* args, int is_vertical) {
     scrollbox_storage* stor = args->storage_data;
+    if (!stor) return;
 
-    if (!stor->content_pixels) {
-        *args->transform = (arb_mat3x2){0}; return;
-    }
+    scrollbox_axis* a = is_vertical ? &stor->y : &stor->x;
+    if (!a->content_pixels) { *args->transform = (arb_mat3x2){0}; return; }
 
-    // Find handle height as a fraction of displayed height
-    float visible_fraction = (float)stor->display_pixels / stor->content_pixels;
-    if (visible_fraction > 1.0f) visible_fraction = 1.0f; // clamp
+    // 1) Length - range > 0 means content > display, so length < track
+    int   range  = scrollbox_axis_clamp(a);
+    int   track  = is_vertical ? args->layout->given_height : args->layout->given_width;
+    int   length = range ? (int)((float)track * a->display_pixels / a->content_pixels) : track;
+    float scale  = track ? (float)length / track : 0.0f;
 
-    // Find handle height
-    int height = stor->display_pixels * visible_fraction;
-    if (height > stor->content_pixels) height = stor->content_pixels;
+    // 2) Offset from track center toward end
+    int offset = range ? (int)((float)(track - length) * ((float)a->position / range - 0.5f)) : 0;
 
-    // Position handle
-    int handle_offset = 0;
-    if (visible_fraction >= 1.0f) {
-        handle_offset = 0;
+    if (is_vertical) {
+        *args->transform = arb_mat3x2_offset(*args->transform, 0, -2.0f * offset / args->resolution_y);
+        *args->transform = arb_mat3x2_scale (*args->transform, 1, scale);
     }
     else {
-        // Find current lerp alpha of content between ends
-        float begin = (stor->content_pixels - stor->display_pixels) / 2;
-        float end   = -begin;
-        float alpha = (vertical_scrollbox_offset(stor) - begin) / (end - begin);
-
-        // Apply alpha to handle movement
-        begin = -(stor->display_pixels / 2) + (height / 2);
-        end   = -begin;
-        handle_offset = begin + (end - begin) * alpha;
+        *args->transform = arb_mat3x2_offset(*args->transform, 2.0f * offset / args->resolution_x, 0);
+        *args->transform = arb_mat3x2_scale (*args->transform, scale, 1);
     }
-
-    // Find vertical scale
-    float sy = (float)height / stor->display_pixels;
-
-    // Apply to transform
-    *args->transform = arb_mat3x2_offset(*args->transform, 0, 2 * (float)handle_offset / args->resolution_y);
-    *args->transform = arb_mat3x2_scale(*args->transform, 1, sy);
 }
 
-static void vertical_scrollbox_handle_cursor_func(const arb_node_update_func_arguments* args) {
-    const arb_scrollbox_data*  data  = args->node_data; 
-    const arb_scrollbox_style* style = data->style;
-    scrollbox_storage*         stor  = args->storage_data;
+// Handle drag moves content by cursor travel scaled to content; Drag needs a fresh press on handle
+static void scrollbox_handle_update(const arb_node_update_func_arguments* args, int is_vertical) {
+    const arb_scrollbox_data* data = args->node_data;
+    scrollbox_storage*        stor = args->storage_data;
+    if (!data || !data->style || !stor) return;
 
-    // Reset style
-    stor->current_handle_style = style->default_style;
+    const arb_scrollbox_style* style  = data->style;
+    scrollbox_axis*            a      = is_vertical ? &stor->y : &stor->x;
+    int                        cursor = is_vertical ? args->mutable->cursor.position_y : args->mutable->cursor.position_x;
+    int                        track  = is_vertical ? args->node_state->given_height   : args->node_state->given_width;
 
-    // Set style to hovered if hovered
-    if (args->hovered) stor->current_handle_style = style->hovered_style;
+    a->current_handle_style = args->hovered ? style->hovered_style : style->default_style;
+    if (!args->mutable->cursor.left_down) { a->is_during_drag = 0; return; }
 
-    // Scroll by draging handle
-    int left_pressed = args->mutable->cursor.left_down;
-    if (left_pressed) {
-        int cursor_y = args->mutable->cursor.position_y;
-        if (stor->is_during_drag) {                            // Was dragged
-            int pixels_change = stor->handle_drag - cursor_y;  // Calculate pixel movement within handle
-            float ratio = stor->display_pixels ? (float)stor->content_pixels / stor->display_pixels : 0.0f;
-            pixels_change = (int)(pixels_change * ratio);
-
-            stor->position -= pixels_change;
-            stor->current_handle_style = style->pressed_style;
-
-            stor->handle_drag = cursor_y;
-            args->mutable->cursor.left_down = 0;   // Consume left click
-        }
-        else if (args->hovered) {
-            int c_left_pressed = args->mutable->cursor.left_down;
-            int p_left_pressed = args->previous->cursor.left_down;
-            if (!(c_left_pressed && !p_left_pressed)) return; // Avoid accidental drag, require new click inside handle    
-            stor->is_during_drag = 1;
-            stor->handle_drag = cursor_y;
-            args->mutable->cursor.left_down = 0;   // Consume left click
-        }
+    // Continue drag, or start it on fresh press inside handle
+    if (a->is_during_drag) {
+        if (track) a->position += (int)((float)(cursor - a->handle_drag) * a->content_pixels / track);
+        a->current_handle_style = style->pressed_style;
     }
-    else stor->is_during_drag = 0;
+    else if (!args->hovered || args->previous->cursor.left_down) return;
+
+    a->is_during_drag               = 1;
+    a->handle_drag                  = cursor;
+    args->mutable->cursor.left_down = 0;    // Consume press
 }
 
-// Special type to apply handle transform and receive cursor events
-static const arb_type vertical_scrollbox_handle_type = {
+static void scrollbox_handle_x_update   (const arb_node_update_func_arguments*    args) { scrollbox_handle_update   (args, 0); }
+static void scrollbox_handle_y_update   (const arb_node_update_func_arguments*    args) { scrollbox_handle_update   (args, 1); }
+static void scrollbox_handle_x_transform(const arb_node_transform_func_arguments* args) { scrollbox_handle_transform(args, 0); }
+static void scrollbox_handle_y_transform(const arb_node_transform_func_arguments* args) { scrollbox_handle_transform(args, 1); }
+
+// Special types to apply handle transform and receive cursor events
+static const arb_type scrollbox_handle_x_type = {
     ARB_TYPE_OVERLAY_INIT,
-    .transform  = vertical_scrollbox_handle_transform_func,
-    .update     = vertical_scrollbox_handle_cursor_func
+    .transform  = scrollbox_handle_x_transform,
+    .update     = scrollbox_handle_x_update
 };
 
-static const arb_node vertical_scrollbox_main_body[] = {
-    // Align node
-    ARB_NODE(arb_align_type, arb_flag_ignore_max_height, &(arb_align_data){
-        .horizontal_align = 0,
-        .vertical_align   = 0
+static const arb_type scrollbox_handle_y_type = {
+    ARB_TYPE_OVERLAY_INIT,
+    .transform  = scrollbox_handle_y_transform,
+    .update     = scrollbox_handle_y_update
+};
+
+// Content at top-left, offset by scroller; Flags open scrolled axes
+#define SCROLLBOX_BODY(ALIGN_FLAGS, IGNORE_MIN) {                                                   \
+    ARB_NODE(arb_align_type, ALIGN_FLAGS, &(arb_align_data){.horizontal_align = 0, .vertical_align = 0}), \
+    ARB_NODE(scrollbox_scroller_type, arb_flag_instanced_data | (IGNORE_MIN), 0),                   \
+    ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_scrollbox_data, child)) \
+}
+static const arb_node vertical_scrollbox_body[]   = SCROLLBOX_BODY(arb_flag_ignore_max_height, arb_flag_ignore_min_height);
+static const arb_node horizontal_scrollbox_body[] = SCROLLBOX_BODY(arb_flag_ignore_max_width,  arb_flag_ignore_min_width);
+static const arb_node biaxial_scrollbox_body[]    = SCROLLBOX_BODY(  // Clipped, content would cover handles
+    arb_flag_clipbox | arb_flag_ignore_max_width | arb_flag_ignore_max_height, arb_flag_ignore_min_width | arb_flag_ignore_min_height
+);
+#undef SCROLLBOX_BODY
+
+static const arb_node scrollbox_handle_x[] = {
+    // Require handle height
+    ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
+        .flag   = arb_sizebox_overwrite_all_height,
+        .height = {16, 16, 1}
     }),
-    // Scroller node, data = scrollbox data itself
-    ARB_NODE(vertical_scrollbox_scroller_type, arb_flag_instanced_data | arb_flag_ignore_min_height, 0),
-    ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_scrollbox_data, child))
+    // Handle node, data = scrollbox data itself
+    ARB_NODE(scrollbox_handle_x_type, arb_flag_instanced_data, 0),
+    // Handle visual
+    ARB_NODE(
+        arb_box_type,
+        arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
+        offsetof(scrollbox_storage, x.current_handle_style)
+    ),
+    ARB_LAST
 };
 
-static const arb_node vertical_scrollbox_handle[] = {
+static const arb_node scrollbox_handle_y[] = {
     // Require handle width
     ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
         .flag  = arb_sizebox_overwrite_all_width,
         .width = {16, 16, 1}
     }),
     // Handle node, data = scrollbox data itself
-    ARB_NODE(vertical_scrollbox_handle_type, arb_flag_instanced_data, 0),
+    ARB_NODE(scrollbox_handle_y_type, arb_flag_instanced_data, 0),
     // Handle visual
     ARB_NODE(
         arb_box_type,
         arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
-        offsetof(scrollbox_storage, current_handle_style)
+        offsetof(scrollbox_storage, y.current_handle_style)
     ),
     ARB_LAST
 };
+
+// ===========================
+// Vertical Scrollbox
 
 const arb_node arb_vertical_scrollbox_structure[] = {
     // Storage for state
@@ -2910,191 +2927,20 @@ const arb_node arb_vertical_scrollbox_structure[] = {
     // Clipbox
     ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_height, &(arb_box_data){.tint = {0, 0, 0, 0}}),
     // Scroll input
-    ARB_NODE(arb_input_handle_type, arb_flag_none, vertical_scrollbox_scroll_cursor_func),
+    ARB_NODE(arb_input_handle_type, arb_flag_none, scrollbox_scroll_update),
     ARB_NODE(arb_input_call_type, arb_flag_instanced_data, 0), // Call with scrollbox data
     // Row - content/handle
     ARB_NODE(arb_row_type, arb_flag_none, &(arb_row_data){
         .spacing        = {16, ARB_INF_LENGTH, ARB_EPS_FLEX},
         .vertical_align = 0.5
     }),
-    ARB_IDIR(vertical_scrollbox_main_body),
-    ARB_IDIR(vertical_scrollbox_handle),
+    ARB_IDIR(vertical_scrollbox_body),
+    ARB_IDIR(scrollbox_handle_y),
     ARB_LAST
 };
 
 // ===========================
 // Horizontal Scrollbox
-
-static const float scroll_speed_horizontal = 3500;
-
-static void horizontal_scrollbox_scroll_cursor_func(const arb_node_update_func_arguments* args) {
-    scrollbox_storage* stor = args->storage_data;
-    if (args->raw_hovered) {
-        float pixel_change = args->mutable->cursor.scroll_delta * args->delta_time * scroll_speed_horizontal;
-        stor->position += pixel_change;
-    }
-}
-
-// Content offset from scroll position, clamping position into content range; Idempotent, called by both transforms
-static int horizontal_scrollbox_offset(scrollbox_storage* stor) {
-    int offset_to_align = stor->content_pixels / 2;  // start offseting from align - hardcoded left
-    int total_offset    = offset_to_align + stor->position;
-
-    // No scrolling needed
-    if (stor->content_pixels <= stor->display_pixels) {
-        total_offset  = 0;
-        stor->position = 0;
-    } 
-    // Clamp
-    else {
-        int max_offset = (stor->content_pixels - stor->display_pixels) / 2;
-        if (total_offset >  max_offset) {
-            total_offset = max_offset;
-            stor->position = max_offset - offset_to_align;
-        }
-        if (total_offset < -max_offset) {
-            total_offset = -max_offset;
-            stor->position = -max_offset - offset_to_align;
-        }
-    }
-    return total_offset;
-}
-
-static void horizontal_scrollbox_transform_func(const arb_node_transform_func_arguments* args) {
-    scrollbox_storage* stor = args->storage_data;
-    *args->transform = arb_mat3x2_offset(*args->transform, 2 * (float)horizontal_scrollbox_offset(stor) / args->resolution_x, 0);
-}
-
-static void horizontal_scrollbox_position(const arb_node_layout_func_arguments* args) {
-    // Do not position child, as it's transform is dynamic not static
-    // Ensure static offset is 0
-    arb_overlay_position_func(args);
-
-    // Probe width
-    scrollbox_storage* stor = args->storage_data;
-    stor->display_pixels = args->node_state->given_width;
-    stor->content_pixels = args->children_count ? args->children_states[0]->given_width : 0;
-}
-
-// Special type to offset content and probe width given and measured
-static const arb_type horizontal_scrollbox_scroller_type = {
-    ARB_TYPE_OVERLAY_INIT,
-    .position   = horizontal_scrollbox_position,
-    .transform  = horizontal_scrollbox_transform_func
-};
-
-static void horizontal_scrollbox_handle_transform_func(const arb_node_transform_func_arguments* args) {
-    scrollbox_storage* stor = args->storage_data;
-
-    if (!stor->content_pixels) {
-        *args->transform = (arb_mat3x2){0}; return;
-    }
-
-    // Find handle width as a fraction of displayed width
-    float visible_fraction = (float)stor->display_pixels / stor->content_pixels;
-    if (visible_fraction > 1.0f) visible_fraction = 1.0f; // clamp
-
-    // Find handle width
-    int width = stor->display_pixels * visible_fraction;
-    if (width > stor->content_pixels) width = stor->content_pixels;
-
-    // Position handle
-    int handle_offset = 0;
-    if (visible_fraction >= 1.0f) {
-        handle_offset = 0;
-    }
-    else {
-        // Find current lerp alpha of content between ends
-        float begin = (stor->content_pixels - stor->display_pixels) / 2;
-        float end   = -begin;
-        float alpha = (horizontal_scrollbox_offset(stor) - begin) / (end - begin);
-
-        // Apply alpha to handle movement
-        begin = -(stor->display_pixels / 2) + (width / 2);
-        end   = -begin;
-        handle_offset = begin + (end - begin) * alpha;
-    }
-
-    // Find horizontal scale
-    float sx = (float)width / stor->display_pixels;
-
-    // Apply to transform
-    *args->transform = arb_mat3x2_offset(*args->transform, 2 * (float)handle_offset / args->resolution_x, 0);
-    *args->transform = arb_mat3x2_scale(*args->transform, sx, 1);
-}
-
-static void horizontal_scrollbox_handle_cursor_func(const arb_node_update_func_arguments* args) {
-    const arb_scrollbox_data*   data  = args->node_data; 
-    const arb_scrollbox_style*  style = data->style;
-    scrollbox_storage*          stor  = args->storage_data;
-
-    // Reset style
-    stor->current_handle_style = style->default_style;
-
-    // Set style to hovered if hovered
-    if (args->hovered) stor->current_handle_style = style->hovered_style;
-
-    // Scroll by draging handle
-    int left_pressed = args->mutable->cursor.left_down;
-    if (left_pressed) {
-        int cursor_x = args->mutable->cursor.position_x;
-        if (stor->is_during_drag) {                            // Was dragged
-            int pixels_change = stor->handle_drag - cursor_x;  // Calculate pixel movement within handle
-            float ratio = stor->display_pixels ? (float)stor->content_pixels / stor->display_pixels : 0.0f;
-            pixels_change = (int)(pixels_change * ratio);
-
-            stor->position += pixels_change;
-            stor->current_handle_style = style->pressed_style;
-
-            stor->handle_drag = cursor_x;
-            args->mutable->cursor.left_down = 0;   // Consume left click
-        }
-        else if (args->hovered) {
-            int c_left_pressed = args->mutable->cursor.left_down;
-            int p_left_pressed = args->previous->cursor.left_down;
-            if (!(c_left_pressed && !p_left_pressed)) return; // Avoid accidental drag, require new click inside handle    
-            stor->is_during_drag = 1;
-            stor->handle_drag = cursor_x;
-            args->mutable->cursor.left_down = 0;   // Consume left click
-        }
-    }
-    else stor->is_during_drag = 0;
-}
-
-// Special type to apply handle transform and receive cursor events
-static const arb_type horizontal_scrollbox_handle_type = {
-    ARB_TYPE_OVERLAY_INIT,
-    .transform  = horizontal_scrollbox_handle_transform_func,
-    .update     = horizontal_scrollbox_handle_cursor_func
-};
-
-static const arb_node horizontal_scrollbox_main_body[] = {
-    // Align node
-    ARB_NODE(arb_align_type, arb_flag_ignore_max_width, &(arb_align_data){
-        .horizontal_align = 0,
-        .vertical_align   = 0
-    }),
-    // Scroller node, data = scrollbox data itself
-    ARB_NODE(horizontal_scrollbox_scroller_type, arb_flag_instanced_data | arb_flag_ignore_min_width, 0),
-    ARB_NODE(arb_indirect_type, arb_flag_instanced_data | arb_flag_indirected_data, offsetof(arb_scrollbox_data, child))
-};
-
-static const arb_node horizontal_scrollbox_handle[] = {
-    // Require handle height
-    ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
-        .flag   = arb_sizebox_overwrite_all_height,
-        .height = {16, 16, 1}
-    }),
-    // Handle node, data = scrollbox data itself
-    ARB_NODE(horizontal_scrollbox_handle_type, arb_flag_instanced_data, 0),
-    // Handle visual
-    ARB_NODE(
-        arb_box_type,
-        arb_flag_storaged_data | arb_flag_indirected_data | arb_flag_ignore_max_width | arb_flag_ignore_max_height,
-        offsetof(scrollbox_storage, current_handle_style)
-    ),
-    ARB_LAST
-};
 
 const arb_node arb_horizontal_scrollbox_structure[] = {
     // Storage for state
@@ -3102,15 +2948,60 @@ const arb_node arb_horizontal_scrollbox_structure[] = {
     // Clipbox
     ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_width, &(arb_box_data){.tint = {0, 0, 0, 0}}),
     // Scroll input
-    ARB_NODE(arb_input_handle_type, arb_flag_none, horizontal_scrollbox_scroll_cursor_func),
+    ARB_NODE(arb_input_handle_type, arb_flag_none, horizontal_scrollbox_scroll_update),
     ARB_NODE(arb_input_call_type, arb_flag_instanced_data, 0), // Call with scrollbox data
     // Column - content/handle
     ARB_NODE(arb_column_type, arb_flag_none, &(arb_column_data){
         .spacing          = {16, ARB_INF_LENGTH, ARB_EPS_FLEX},
         .horizontal_align = 0.5
     }),
-    ARB_IDIR(horizontal_scrollbox_main_body),
-    ARB_IDIR(horizontal_scrollbox_handle),
+    ARB_IDIR(horizontal_scrollbox_body),
+    ARB_IDIR(scrollbox_handle_x),
+    ARB_LAST
+};
+
+// ===========================
+// Biaxial Scrollbox
+// Content and both handles fill their cells, so handle tracks match display lengths
+
+static const arb_node biaxial_scrollbox_corner[] = {
+    // Empty cell below vertical handle, right of horizontal handle
+    ARB_NODE(arb_sizebox_type, arb_flag_none, &(arb_sizebox_data){
+        .flag   = arb_sizebox_overwrite_all,
+        .width  = {16, 16, 0},
+        .height = {16, 16, 0}
+    }),
+    ARB_LAST
+};
+
+static const arb_node biaxial_scrollbox_top[] = {
+    // Row - content/vertical handle
+    ARB_NODE(arb_row_type, arb_flag_none, &(arb_row_data){.spacing = {16, 16, 0}}),
+    ARB_IDIR(biaxial_scrollbox_body),
+    ARB_IDIR(scrollbox_handle_y),
+    ARB_LAST
+};
+
+static const arb_node biaxial_scrollbox_bottom[] = {
+    // Row - horizontal handle/corner
+    ARB_NODE(arb_row_type, arb_flag_none, &(arb_row_data){.spacing = {16, 16, 0}}),
+    ARB_IDIR(scrollbox_handle_x),
+    ARB_IDIR(biaxial_scrollbox_corner),
+    ARB_LAST
+};
+
+const arb_node arb_biaxial_scrollbox_structure[] = {
+    // Storage for state
+    ARB_NODE(arb_storage_type, arb_flag_none, sizeof(scrollbox_storage)),
+    // Clipbox
+    ARB_NODE(arb_box_type, arb_flag_clipbox | arb_flag_ignore_min_width | arb_flag_ignore_min_height, &(arb_box_data){.tint = {0, 0, 0, 0}}),
+    // Scroll input
+    ARB_NODE(arb_input_handle_type, arb_flag_none, scrollbox_scroll_update),
+    ARB_NODE(arb_input_call_type, arb_flag_instanced_data, 0), // Call with scrollbox data
+    // Column - top row/bottom row
+    ARB_NODE(arb_column_type, arb_flag_none, &(arb_column_data){.spacing = {16, 16, 0}}),
+    ARB_IDIR(biaxial_scrollbox_top),
+    ARB_IDIR(biaxial_scrollbox_bottom),
     ARB_LAST
 };
 
