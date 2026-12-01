@@ -1,6 +1,6 @@
 # Arbor
 
-Arbor is a C99, data-driven, user-interface system, with little depedency (only standard c99 library).   
+Arbor is a C11, data-driven, user-interface system, with little dependency (only the C standard library).   
 
 It allows retained layout generation, with immediate animations. Thanks to *instancing* mechanism, user can create reusable, interactive UI structures.  
 
@@ -21,10 +21,11 @@ Arbor is renderer agnostic as, instead of doing gpu api calls, it returns sorted
 | --- | --- |
 | Single header library | Easy compilation - no linking, no build systems |
 | Renderer Agnostic | Arbor returns lists of rendering primitives, you can easily render with own renderer/engine |
-| Data Driven | Arbor is all data - UI can be easily generated with code, or predefinied as a static array |
-| Reusable Components | Using *instancing system*, user can define ui element once and use multiple times with diffrent images/texts/contents |
-| Cursor Input Handling | Just pass mouse position and state, and buttons will work |
-| Incremental layout invalidation | For big static structures, use *arb_invalidation_type* to block recreating subtree layout - usefull for long textes!
+| Data Driven | Arbor is all data - UI can be easily generated with code, or predefined as a static array |
+| Reusable Components | Using *instancing system*, user can define ui element once and use multiple times with different images/texts/contents |
+| Cursor and Keyboard Input | Just pass mouse and keyboard state, and buttons, sliders and scrollboxes will work |
+| Text Editing | Ready-made text editor with selection, clipboard and undo/redo hooks |
+| Incremental layout invalidation | For big static structures, use *arb_invalidation_type* to block recreating subtree layout - useful for long texts!
 | Transform and clipping support | Everything in arbor can be arbitrary rotated, translated, scaled or trimmed
 | Custom Node Types | User can define own types, if willing to |
 
@@ -39,7 +40,7 @@ Arbor is renderer agnostic as, instead of doing gpu api calls, it returns sorted
 
 ## Testing Arbor
 
-Some examples can be found in ``examples`` folder, along with example OpenGL rendered. If You are not sure yet whether Arbor is for you check them out!
+Some examples can be found in ``examples`` folder, along with an example OpenGL renderer. If You are not sure yet whether Arbor is for you check them out!
 
 Following can be run on Linux to run example:
 ```sh
@@ -82,6 +83,8 @@ In **one** source file, define following to build implementation:
 #define ARBOR_IMPL
 #include "arbor/arbor.h"
 ```
+
+The host application must also define Arbor's injection functions: `arb_injection_text_layout`, `arb_injection_clipboard_set`, `arb_injection_clipboard_get` and `arb_injection_undo_push`. See the [Integration Reference](documentation/integration_reference.md); `examples/engine/main.c` implements all of them.
 
 ## License
 
